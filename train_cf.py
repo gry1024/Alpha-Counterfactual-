@@ -118,11 +118,12 @@ def main():
     for name, default in dict(seed=0, cuda=0, rounds=20, parents=10,
                               pool_capacity=50, horizon=20,
                               max_nodes=60, max_depth=10, max_backtrack=100, chunk_size=64,
-                              llm_timeout=600, llm_attempts=5, llm_retry_wait=5, llm_max_tokens=16384, n_factors=20).items():
+                              llm_timeout=600, llm_attempts=5, llm_retry_wait=5, llm_max_tokens=65536, n_factors=20).items():
         parser.add_argument("--" + name.replace("_", "-"), type=int, default=default, dest=name)
-    for name, default in dict(alpha=5.0, beta=800.0, gamma=2.0, cost_weight=2.0, temperature=0.5, correlation_threshold=0.8).items():
+    for name, default in dict(alpha=5.0, beta=800.0, gamma=2.0, cost_weight=2.0, temperature=0.5, correlation_threshold=0.8,
+                              eps_ic=1e-3, eps_pool=1e-4, eps_distance=0.1).items():
         parser.add_argument("--" + name.replace("_", "-"), type=float, default=default, dest=name)
-    for name in ("no-cf-evidence", "no-pool-credit", "no-memory", "no-pool-selection"):
+    for name in ("no-cf-evidence", "no-pool-credit", "no-memory", "no-pool-selection", "no-prediction"):
         parser.add_argument("--" + name, action="store_true")
     parser.add_argument("--llm-only", action="store_true",
                         help="No numerical feedback or memory; random parents and offspring")

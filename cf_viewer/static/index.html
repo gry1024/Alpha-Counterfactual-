@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>CF Observatory · 因子演化实验室</title>
+    <style>
+      /*STYLE*/
+    </style>
+  </head>
+  <body>
+    <div class="shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <span class="brand-icon">⌁</span>
+          <div>CF OBSERVATORY<small>因子演化实验室</small></div>
+        </div>
+        <div class="run-label">EXPERIMENT</div>
+        <div id="run-name">正在读取实验…</div>
+        <div id="run-status"></div>
+        <nav id="global-nav">
+          <button data-view="overview">◈　实验总览</button
+          ><button data-view="lineage">⑂　因子谱系</button
+          ><button data-view="files">▤　文件与完整日志</button>
+        </nav>
+        <div class="round-label">
+          EVOLUTION ROUNDS <span id="round-count"></span>
+        </div>
+        <nav id="round-nav" aria-label="演化轮次"></nav>
+        <div class="side-footer">
+          <span class="dot"></span> 日志只读视图<span id="mode"></span>
+        </div>
+      </aside>
+      <main>
+        <header class="topbar">
+          <div>
+            <span class="eyebrow">COUNTERFACTUAL RESEARCH</span
+            ><span id="breadcrumb">实验总览</span>
+          </div>
+          <div class="actions">
+            <button id="refresh">↻ 刷新数据</button
+            ><button id="theme" aria-label="切换深浅主题">◐</button>
+          </div>
+        </header>
+        <div id="content" aria-live="polite">
+          <div class="empty">正在解析实验数据…</div>
+        </div>
+        <footer id="footer"></footer>
+      </main>
+    </div>
+    <!--SNAPSHOT-->
+    <script>
+      /*SCRIPT*/
+    </script>
+  </body>
+</html>

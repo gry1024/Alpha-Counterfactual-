@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 from .alpha_pool import AlphaCFPool
 from .expression import parse
+from .prompt import PROMPT_EVOLUTION_OBSERVED, PROMPT_INTERVENTION
 from .trainer import AlphaCFTrainer
 
 
@@ -110,6 +111,42 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(len(trainer.memory["f0"]), 1)
         self.assertEqual(trainer.lineage[0]["selection_policy"], "uniform_random_v1")
         self.assertEqual(trainer.lineage[0]["child_description"], "An edit")
+        self.assertEqual(trainer.memory["f0"][0]["decision"]["candidates"],
+                         [dict(expression=str(self.a), description="An edit", evidence_refs=[], admitted=True)])
+
+    def test_prediction_error_uses_flat_band(self):
+        self.args.no_cf_evidence = self.args.no_pool_credit = False
+        trainer = self.make_trainer()
+        self.pool.evaluate = Mock(side_effect=lambda e: dict(reward=0.05 if str(e) == str(self.parent) else 0.0505))
+        self.pool.signal_distance = Mock(return_value=0.5)
+        self.pool.signal_comparison = Mock(return_value=dict(coverage_change=0.0, common_rank_correlation=0.5))
+        self.pool.utility = Mock(return_value=0.2)
+        with redirect_stdout(StringIO()):
+            parent = trainer.reason_about(self.parent, 0.1, dict(understanding="A hypothesis",
+                mechanisms=[dict(path=[], replacement="$open", description="Change input", claim="A hypothesis",
+                                 prediction=dict(delta_ic="up", delta_pool="up", distance="up"))]))
+        self.assertEqual(parent["mechanisms"][0]["prediction_error"],
+                         dict(delta_ic=True, delta_pool=False, distance=False))
+
+    def test_no_prediction_measures_interventions_without_understanding(self):
+        self.args.no_cf_evidence = self.args.no_pool_credit = False
+        self.args.no_prediction = True
+        trainer = self.make_trainer()
+        self.pool.evaluate = Mock(side_effect=lambda e: dict(reward=0.05 if str(e) == str(self.parent) else 0.06))
+        self.pool.signal_distance = Mock(return_value=0.5)
+        self.pool.signal_comparison = Mock(return_value=dict(coverage_change=0.0, common_rank_correlation=0.5))
+        self.pool.utility = Mock(return_value=0.2)
+        with redirect_stdout(StringIO()):
+            parent = trainer.reason_about(self.parent, 0.1, dict(
+                mechanisms=[dict(path=[], replacement="$open", description="Change input")]))
+            trainer.ask = Mock(return_value=dict(offspring=[]))
+            trainer.evolve(parent, [])
+        self.assertIs(trainer.ask.call_args.args[0], PROMPT_EVOLUTION_OBSERVED)
+        self.assertIs(trainer.prompt("reasoning"), PROMPT_INTERVENTION)
+        self.assertNotIn("understanding", parent)
+        self.assertNotIn("updated_understanding", parent)
+        self.assertNotIn("prediction_error", parent["mechanisms"][0])
+        self.assertAlmostEqual(parent["mechanisms"][0]["delta_ic"], 0.01)
 
 
     def test_llm_only_parents_and_context_use_no_numerical_feedback(self):
@@ -122,17 +159,21 @@ class SelectionTests(unittest.TestCase):
             selected = trainer.select_parents()
             context = trainer.reasoning_context(self.parent)
             parent = trainer.reason_about(self.parent, None, dict(understanding="A hypothesis",
-                mechanisms=[dict(path=[], replacement="$open", description="Change input", reason="A prediction")]))
+                mechanisms=[dict(path=[], replacement="$open", description="Change input", claim="A hypothesis",
+                                 prediction=dict(delta_ic="down", delta_pool="flat", distance="up"))]))
             trainer.ask = Mock(return_value=dict(updated_understanding="Still untested", offspring=[]))
             trainer.evolve(parent, [])
         sample.assert_called_once_with(range(2), 1)
         self.assertEqual(selected, [self.parent])
         self.assertIsNone(context["reward"])
+        self.assertIsNone(context["pool_contribution"])
         self.assertEqual(context["previous_understanding"], {})
         self.assertFalse(context["cf_enabled"])
         self.assertIsNone(parent["reward"])
-        for key in ("delta_cf", "pool_credit", "signal_distance", "coverage_change", "common_rank_correlation"):
+        for key in ("delta_ic", "delta_pool", "distance", "coverage_change", "common_rank_correlation"):
             self.assertIsNone(parent["mechanisms"][0][key])
+        self.assertEqual(parent["mechanisms"][0]["prediction_error"],
+                         dict(delta_ic=None, delta_pool=None, distance=None))
         self.assertEqual(trainer.ask.call_args.args[1]["historical_memory"], [])
         self.pool.utility.assert_not_called()
         self.pool.evaluate.assert_not_called()
