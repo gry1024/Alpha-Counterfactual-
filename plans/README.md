@@ -68,6 +68,24 @@ signal_distance 使用完整 Train 上的平均并列秩归一化信号。将信
 `--llm-only` 是独立的最低条件配置：自动开启 `--no-cf-evidence --no-pool-credit --no-memory --no-pool-selection`，另外均匀随机选择父代，不使用删除信用；LLM 的父代 RankIC 设为 null，不提供任何历史评分/录取反馈。仍保留当前公式、AST、算子说明、结构限制与 LLM 自己提出的未测量机制；子代均匀随机替换。初始池和抽中因子的数值可用性检查、OLS 权重及 Validation/Test 报告仍执行，但结果不参与生成或选择。日志标记 `search_policy=llm_only_v1`。这是多组件联合移除的最低条件对照，不用于单独归因某一个组件。
 
 
-## 当前论文模块矩阵（2026-10-20）
+## 当前受控反馈消融
 
-CE/MM/OS 分别表示 Counterfactual evidence、Mechanism memory、Offspring selection；当前五行是 ×××、√××、√√×、√×√、√√√，七项 Test 指标和日志来源以 result.md 为准。CSI300 Full 已统一为 seed=0、20 轮的 20261020_010800_360523_csi300_0_MiniMax-M3。Full 受限流影响完成 166 次替换决策，其他四组各 200 次；llm-only 还改变父代抽样和数值反馈，论文保留这些限制。评分项逐项消融及敏感性独立待补，本次没有修改搜索或回测实现。
+`train_cf.py --ablation NAME` 明确指定四组之一，未指定且没有旧消融开关时默认 Full。
+实现：`src/alpha_cf/ablation.py` 构造模型可见反馈，`prompt.py` 组合无修正提示，`trainer.py` 在全轮实测结束后统一转换反馈，再进入原有生成和入池流程。
+
+| NAME | 干预反馈 | 显式理解修正 | 链式记忆 |
+|---|---|---|---|
+| `no-feedback-revision` | 隐藏 | 关闭 | 保留 |
+| `shuffled-feedback` | 同轮随机错配 | 开启 | 保留 |
+| `no-memory` | 真实 | 开启 | 关闭 |
+| `full` | 真实 | 开启 | 保留 |
+
+四组共同使用初始理解、机制提案和方向预测；真实干预计算、父代选择、子代数量上限、评分与入池、数据切分及评估完全共用。关闭的是显式修正输出，不宣称能禁止模型内部推理。第一组联合移除实测反馈与修正，不能单独归因其中一个组件。旧 CE/MM/OS 五行矩阵与递增四行属于历史实验，结果不能迁入当前表。
+
+随机错配对当前轮有效干预按数值字段的有效性掩码分组；组内用 Sattolo 随机单环置换整组 `delta_ic / delta_pool / distance / coverage_change / common_rank_correlation`，没有干预拿到自己的向量，保留边际及联合分布。预测误差由接收干预自己的预测与错配后的数值重新计算。独立 RNG 使用 `feedback_seed`（默认实验 seed）和轮号，不改变父代选择的随机数流。同掩码只有一项时隐藏全部实测及误差，并记录 `insufficient_compatible_vectors`，不回退到真实反馈。随机错配不保证破坏所有可能的语义相关性，不应称作独立高斯噪声。
+
+真实数值保留在 `mechanism` 审计事件；`feedback_view` 事件保存模型可见反馈、错配来源和退化原因，这些来源标记不传给模型。第一组历史只有初始理解、未实测提案和选择结果；随机组历史只继承错配结果及相应修正；无记忆组关闭完整历史及 `previous_understanding` 两个入口，审计历史仍保存。当前父因子基础指标、当前池公式及既有简化选择结果是共同信息，不隐藏或随机化入池真实评分。
+
+`args.json` 记录预设、展开后的反馈模式/修正/记忆配置和反馈 seed；每轮池文件记录 `ablation`。新预设禁止混用旧消融开关；未指定预设的历史开关保留原行为并标记 `legacy`。默认 Full 的两个 prompt、实测、生成和入池路径保持原样。
+
+所有新组均在 CSI300、相同 seed 和 20 轮下重新运行；报告最终轮七项 Test 指标 IC、ICIR、RIC、RICIR、AR、MDD、SR，同时检查退出状态、完成轮次、替换决策数、失败和跳过事件。不得按 Test 挑选最佳轮次。相同轮数并不保证相同 token 成本；单 seed 结果只作探索性比较。

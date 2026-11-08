@@ -257,3 +257,45 @@ Return only {{"updated_understanding":"Up to 3 short sentences grounded in evide
 Allow 0 to 5 children; even with offspring=[], return updated_understanding.
 All text fields must be nonempty strings; evidence_refs must be a list of current IDs or [].
 """
+
+# The no-feedback ablation shares all unchanged generation instructions with Full.
+# Only evidence/revision clauses and the revised-understanding output are replaced.
+PROMPT_EVOLUTION_UNREVISED = PROMPT_EVOLUTION
+for _old, _new in (
+    (PROMPT_EVOLUTION.split("\n\n", 1)[0],
+     "\nUse the initial understanding to generate offspring. Intervention measurements are\n"
+     "not supplied. Do not revise the understanding or claim that a hypothesis was tested."),
+    ("First look for redundant structure using the measured mechanisms and historical evidence.",
+     "First look for redundant structure using proposed mechanisms and historical attempts."),
+    ("Use delta_ic, delta_pool and distance together. Near-zero distance can\n"
+     "justify eliminating redundant structure. Conflicting evidence is a tradeoff to reason\n"
+     "about, not a predetermined decision. Unmeasured evidence is not zero.",
+     "Treat mechanism claims and predictions as untested hypotheses. Unmeasured values are not zero."),
+    ("Mechanism evidence and memory are context for your reasoning, not automatic replacement\n"
+     "candidates. You decide whether to reproduce a measured edit or propose a new structure.",
+     "Mechanism proposals and memory are context for generation, not automatic replacement\n"
+     "candidates. You decide whether to reproduce a proposed edit or propose a new structure."),
+    ("Negative delta_ic is useful evidence that this intervention hurt standalone quality;\n"
+     "do not discard negative evidence or mistake every counterfactual edit for an improvement.\n", ""),
+    ("ancestor factors, counterfactual evidence, offspring proposals and selection/retention outcomes.",
+     "ancestor factors, initial understandings, untested mechanism proposals and selection/retention outcomes."),
+    ("evolved before, unless memory is disabled. Historical credits belong to their original\n"
+     "factor and pool context; do not assume they carry unchanged to the current parent.",
+     "evolved before, unless memory is disabled. Historical hypotheses remain untested."),
+    ("connect the updated understanding to the change", "connect the initial understanding to the change"),
+    ("References may include useful negative evidence.", "References identify proposals, not measured support."),
+    ("Historical evidence can inform the description", "Historical proposals can inform the description"),
+    ("Do not treat a positive parent intervention credit as proof that a composed child will work;\n"
+     "the new formula is still an untested hypothesis. Reference actual supplied measurements.",
+     "A proposed edit does not prove that a composed child will work. Do not claim measured support."),
+    ("Existing measured evidence need not transfer unchanged to a new context, so all children\n"
+     "will be evaluated.", "All children will be evaluated."),
+    ("Parent and evidence: {parent}", "Parent and proposed mechanisms: {parent}"),
+    ('Return only {{"updated_understanding":"Up to 3 short sentences grounded in evidence",\n"offspring":',
+     'Return only {{"offspring":'),
+    ("Allow 0 to 5 children; even with offspring=[], return updated_understanding.",
+     "Allow 0 to 5 children. Do not return updated_understanding."),
+):
+    assert _old in PROMPT_EVOLUTION_UNREVISED, _old
+    PROMPT_EVOLUTION_UNREVISED = PROMPT_EVOLUTION_UNREVISED.replace(_old, _new)
+del _old, _new

@@ -12,9 +12,10 @@ import time
 import httpx
 from openai import APIConnectionError, APIError, APIStatusError, OpenAI
 from .expression import ablate, at, complexity, parse, walk
+from .ablation import feedback_view
 from .prompt import (PROMPT_HEAD, PROMPT_FEATURES_AND_OPERATORS, PROMPT_REASONING, PROMPT_EVOLUTION,
                      PROMPT_FEATURES_AND_OPERATORS_OBSERVED, PROMPT_INTERVENTION, PROMPT_EVOLUTION_OBSERVED,
-                     SELECTION_SCORED, SELECTION_RANDOM)
+                     PROMPT_EVOLUTION_UNREVISED, SELECTION_SCORED, SELECTION_RANDOM)
 
 
 class LLMUnavailable(RuntimeError):
@@ -57,6 +58,8 @@ class AlphaCFTrainer:
             file.write(json.dumps(dict(event=event, **values), ensure_ascii=False, allow_nan=False) + "\n")
 
     def prompt(self, task):
+        if task == "evolution" and getattr(self.args, "feedback_mode", "real") == "hidden":
+            return PROMPT_EVOLUTION_UNREVISED
         # Level-2 ablation (--no-prediction): interventions are executed, but the LLM states no
         # understanding or predictions and generates children from the observed outcomes alone.
         if getattr(self.args, "no_prediction", False):
@@ -65,7 +68,7 @@ class AlphaCFTrainer:
 
     def ask(self, prompt, context):
         reasoning = prompt in (PROMPT_REASONING, PROMPT_INTERVENTION)
-        predicting = prompt in (PROMPT_REASONING, PROMPT_EVOLUTION)
+        predicting = prompt in (PROMPT_REASONING, PROMPT_EVOLUTION, PROMPT_EVOLUTION_UNREVISED)
         header = PROMPT_FEATURES_AND_OPERATORS if predicting else PROMPT_FEATURES_AND_OPERATORS_OBSERVED
         base_prompt = header + prompt.format(
             **{key: value if key == "selection_policy" else json.dumps(value, ensure_ascii=False)
@@ -151,7 +154,10 @@ class AlphaCFTrainer:
                 if not all(isinstance(result.get(key), list) for key in keys):
                     raise ValueError(f"Expected required list fields: {', '.join(keys)}")
                 summary = "understanding" if reasoning else "updated_understanding"
-                if predicting and (not isinstance(result.get(summary), str) or not result[summary].strip()):
+                if prompt == PROMPT_EVOLUTION_UNREVISED and "updated_understanding" in result:
+                    raise ValueError("updated_understanding is disabled for this ablation; return only offspring")
+                if predicting and prompt != PROMPT_EVOLUTION_UNREVISED and (
+                        not isinstance(result.get(summary), str) or not result[summary].strip()):
                     raise ValueError(f"Expected nonempty {summary}")
                 items = result["mechanisms" if reasoning else "offspring"]
                 fields = (("description", "replacement") + (("claim",) if predicting else ()) if reasoning
@@ -241,6 +247,8 @@ class AlphaCFTrainer:
     def reasoning_context(self, parent):
         history = [] if self.args.no_memory else self.memory.get(self.chain_ids.get(str(parent)), [])
         previous = history[-1]["parent"] if history else {}
+        understanding_key = ("updated_understanding" if getattr(self.args, "revise_understanding", True)
+                             else "understanding")
         measure = not getattr(self.args, "llm_only", False)
         contribution = None
         if measure and not self.args.no_pool_credit:
@@ -248,7 +256,7 @@ class AlphaCFTrainer:
                 [e for e in self.pool.exprs if str(e) != str(parent)])
         return dict(parent=str(parent), reward=self.pool.evaluate(parent)["reward"] if measure else None,
             pool_contribution=contribution,
-            previous_understanding={k: previous[k] for k in ("expression", "updated_understanding") if k in previous},
+            previous_understanding={k: previous[k] for k in ("expression", understanding_key) if k in previous},
             nodes=[dict(path=p, expression=str(n)) for p, n in walk(parent)],
             cf_enabled=not self.args.no_cf_evidence,
             limits=dict(nodes=self.args.max_nodes, depth=self.args.max_depth, lookback=self.args.max_backtrack))
@@ -325,7 +333,7 @@ class AlphaCFTrainer:
             selection_policy=SELECTION_RANDOM if self.args.no_pool_selection else SELECTION_SCORED,
             limits=dict(nodes=self.args.max_nodes, depth=self.args.max_depth, lookback=self.args.max_backtrack)))
         parent["offspring"] = result["offspring"]
-        if result.get("updated_understanding", "").strip():
+        if getattr(self.args, "revise_understanding", True) and result.get("updated_understanding", "").strip():
             parent["updated_understanding"] = result["updated_understanding"].strip()
             self.record("understanding_update", factor=parent["expression"],
                         updated_understanding=parent["updated_understanding"])
@@ -351,6 +359,7 @@ class AlphaCFTrainer:
     def save(self):
         payload = self.pool.to_dict()
         payload["split"] = "train"
+        payload["ablation"] = getattr(self.args, "ablation", "legacy")
         payload["search_policy"] = ("llm_only_v1" if getattr(self.args, "llm_only", False) else
                                     "interventional_v1" if getattr(self.args, "no_prediction", False) else
                                     "counterfactual_v1")
@@ -396,6 +405,10 @@ class AlphaCFTrainer:
                         print(f"  Skip parent reasoning; retained {parent}: {exc}", flush=True)
                         continue
                     evidence.append((parent, self.reason_about(parent, utility, reasoning)))
+            evidence = feedback_view(evidence, getattr(self.args, "feedback_mode", "real"),
+                getattr(self.args, "feedback_seed", 0), step,
+                dict(delta_ic=getattr(self.args, "eps_ic", 1e-3), delta_pool=getattr(self.args, "eps_pool", 1e-4),
+                     distance=getattr(self.args, "eps_distance", 0.1)), self.record)
             previous_children, added = [], []
             for i, (parent_expr, parent) in enumerate(evidence, 1):
                 print(f"[Evolution {i}/{len(evidence)}]", flush=True)

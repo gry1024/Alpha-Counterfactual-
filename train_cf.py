@@ -20,6 +20,7 @@ from dotenv import load_dotenv
 from alphagen_qlib.stock_data import StockData
 from alpha_cf.alpha_pool import AlphaCFPool
 from alpha_cf.trainer import AlphaCFTrainer, save_json
+from alpha_cf.ablation import PRESETS, configure
 
 SPLITS = {"train": ("2015-01-01", "2021-12-31")}
 
@@ -114,6 +115,9 @@ def main():
     parser.add_argument("--qlib-path")
     parser.add_argument("--start-pool", default="start_pool_simple.json")
     parser.add_argument("--test-only", metavar="FINAL_JSON")
+    parser.add_argument("--ablation", choices=tuple(PRESETS),
+                        help="Controlled feedback ablation; defaults to full without legacy flags")
+    parser.add_argument("--feedback-seed", type=int, help="Independent feedback shuffle seed; defaults to seed")
     parser.add_argument("--reasoning-workers", "--diagnosis-workers", dest="reasoning_workers", type=int, default=5)
     for name, default in dict(seed=0, cuda=0, rounds=20, parents=10,
                               pool_capacity=50, horizon=20,
@@ -137,6 +141,10 @@ def main():
         args = argparse.Namespace(**{k: config.get(k, v) for k, v in vars(args).items()})
     if args.llm_only:
         args.no_cf_evidence = args.no_pool_credit = args.no_memory = args.no_pool_selection = True
+    try:
+        configure(args)
+    except ValueError as exc:
+        parser.error(str(exc))
     weights = np.array([args.alpha, args.beta, args.gamma, args.cost_weight])
     if not np.isfinite(weights).all() or (weights < 0).any() or (not args.no_pool_selection and not (weights > 0).any()):
         parser.error("Score weights must be finite, nonnegative and not all zero")
