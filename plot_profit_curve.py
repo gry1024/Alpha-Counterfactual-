@@ -29,6 +29,7 @@ RUNS: dict = {
         "Ours": {"path": "data/cf_logs/20261013_225346_506634_csi300_0_MiniMax-M3/ret_s.npy", "data_start_date": "2023-05-01"},
 
         "AlphaAgent": "data/logs/alphaagent/csi300/validation_combiners_20261102/blend_smooth_v1/ret_s.npy",
+        "AlphaForge": "data/aff_logs/csi300/n20/ret_s.npy",
         "CSI300 Index": {
             "path":            "data/index_real_logs/pool_all/real_csi300/ret_s.npy",
             "data_start_date": "2023-05-01",   # first entry in the .npy file
@@ -39,6 +40,7 @@ RUNS: dict = {
         },
     },
     "csi500": {
+        "AlphaForge": "data/aff_logs/csi500/snapshot_20261107_n15/ret_s.npy",
         "LightGBM": "data/lightgbm_logs/csi500/ret_s.npy",
         "XGBoost": "data/xgboost_logs/csi500/ret_s.npy",
         "Alpha158": "data/alpha158_logs/csi500_equal_weight/ret_s.npy",
@@ -67,6 +69,7 @@ RUNS: dict = {
         "AlphaGen": "data/ppo_logs/pool_20/ppo_csi1000_20_0-20261014201645/ppo_csi1000_20_0_20261014201645/ret_s.npy",
         "Ours": "data/cf_logs/20261024_224833_312713_csi1000_0_gd-mobile-deepseek-v4.1-flash-1017/ret_s.npy",
         "AlphaAgent": "data/logs/alphaagent/csi1000/paper_deepseek_20261024/validation_zoo_v2_20261024/trial_best_union/ret_s.npy",
+        "AlphaForge": "data/aff_logs/csi1000/ret_s.npy",
         "CSI1000 Index": {
             "path": "data/index_real_logs/pool_all/real_csi1000/ret_s.npy",
             "color": "#000000",
@@ -90,10 +93,11 @@ PALETTE: dict[str, str] = {
     "AlphaPROBE": "#E6AE46",
     "AlphaGen":   "#7CC5A1",
     "AlphaAgent": "#6B6B6B",
+    "AlphaForge": "#A0785A",
     "Ours":       "#C8324A",
 }
-LEGEND_ORDER = ("Ours", "AlphaAgent", "AlphaSAGE", "AlphaPROBE", "AlphaGen", "AlphaQCM",
-                "Alpha158", "GP", "XGBoost", "LightGBM")
+LEGEND_ORDER = ("Ours", "AlphaAgent", "AlphaSAGE", "AlphaPROBE", "AlphaForge", "AlphaGen",
+                "AlphaQCM", "Alpha158", "GP", "XGBoost", "LightGBM")
 
 # Apply locally so importing this script does not restyle other figures.
 PLOT_STYLE = {
