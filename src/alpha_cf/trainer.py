@@ -19,7 +19,7 @@ from .prompt import (PROMPT_HEAD, PROMPT_FEATURES_AND_OPERATORS, PROMPT_REASONIN
 
 
 class LLMUnavailable(RuntimeError):
-    """Transient API failures exhausted the configured attempts."""
+    """API or response-validation failures exhausted the configured attempts."""
 
 
 def save_json(path, value):
@@ -180,7 +180,7 @@ class AlphaCFTrainer:
                 self.record("invalid_llm_response", attempt=attempt, **log_context, error=error)
                 print(f"  Invalid LLM response (attempt {attempt}/{attempts}): {exc}", flush=True)
                 if attempt == attempts:
-                    raise
+                    raise LLMUnavailable(f"Invalid response after {attempts} attempts: {error}") from exc
 
     def evaluate(self, text, measure=True):
         try:
@@ -189,7 +189,8 @@ class AlphaCFTrainer:
                 self.record("candidate", expression=str(expr), measured=False)
                 return expr
             result = self.pool.evaluate(expr)
-            self.record("factor", expression=str(expr), **{k: v for k, v in result.items() if k != "signal"})
+            self.record("factor", expression=str(expr),
+                        **{k: v for k, v in result.items() if k not in ("signal", "combination_signal")})
             print(f"> Evaluated: RankIC={result['reward']:+.6f}, |R|={abs(result['reward']):.6f}, "
                   f"cost={result['cost']:.6f}, nodes={complexity(expr)}, expr={expr}", flush=True)
             return expr

@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 import httpx
 from openai import APIError
 
-from .trainer import AlphaCFTrainer
+from .trainer import AlphaCFTrainer, LLMUnavailable
 
 
 class StreamingTests(unittest.TestCase):
@@ -42,7 +42,7 @@ class StreamingTests(unittest.TestCase):
 
     def test_truncation_reports_budget_instead_of_empty_json(self):
         trainer = self.trainer([self.chunk(reasoning="unfinished", finish="length")])
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError, "output token limit.*16384"):
+        with redirect_stdout(StringIO()), self.assertRaisesRegex(LLMUnavailable, "output token limit.*16384"):
             self.ask(trainer)
 
     def test_provider_stream_error_retries_then_accepts_final_json(self):
@@ -72,7 +72,7 @@ class StreamingTests(unittest.TestCase):
 
     def test_empty_final_content_still_fails(self):
         trainer = self.trainer([self.chunk(reasoning="not a final answer", finish="stop")])
-        with redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError, "empty"):
+        with redirect_stdout(StringIO()), self.assertRaisesRegex(LLMUnavailable, "empty"):
             self.ask(trainer)
 
 

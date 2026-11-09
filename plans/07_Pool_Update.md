@@ -17,7 +17,7 @@
 
 在等价分组前，子代必须同时满足 max_correlation <= correlation_threshold（默认 0.8，peers 排除原 parent）与 pool_credit > 1e-6（固定严格门槛）。无法计算的相关性按 1 处理。全部子代统一执行，无等价简化例外；parent 自身只作为保留基准，不过滤。
 
-parent 与通过两个硬门槛的有效新子代统一竞争，先按完整有效掩码和归一化排名一致/整体反向一致分组，每组只保留 complexity 最低的公式；复杂度相同保留原顺序。等价检查见 [机制证据](03_Mechanism_Credit.md)，不能仅凭共享样本相关性或 distance 阈值合并。
+parent 与通过两个硬门槛的有效新子代统一竞争，先按完整有效掩码、归一化排名和 z-score 组合信号一致/整体反向一致分组，每组只保留 complexity 最低的公式；复杂度相同保留原顺序。等价检查见 [机制证据](03_Mechanism_Credit.md)，不能仅凭共享样本相关性或 distance 阈值合并。
 
 每个组代表直接按 S=α|R|+βC_pool+γD+λ(1-C_cost) 评分，默认权重 5/800/2/2。不使用候选集合缩放；C_pool 使用完整 Train 的原始组合增益。
 

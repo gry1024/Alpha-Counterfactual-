@@ -5,6 +5,7 @@ import numpy as np
 import torch
 from alphagen.utils.correlation import batch_pearsonr
 from .expression import complexity
+from .normalization import SIGNAL_NORMALIZATION, zscore
 
 
 def rank(x):
@@ -79,12 +80,12 @@ class AlphaCFPool:
             cost = (1 - spearman(signal[1:], signal[:-1]).nanmean().item()) / 2
             if not np.isfinite([reward, cost]).all():
                 raise ValueError("Factor has no usable cross-sectional variation")
-            self.cache[key] = dict(signal=signal, reward=reward, ic=reward, cost=cost)
+            self.cache[key] = dict(signal=signal, combination_signal=zscore(value), reward=reward, ic=reward, cost=cost)
         return self.cache[key]
 
     def signal(self, expr):
-        # Missing exposures receive neutral rank before OLS combination.
-        return self.evaluate(expr)["signal"].nan_to_num().double()
+        # Fit, intervention credit and pool updates all use the same z-score exposures.
+        return self.evaluate(expr)["combination_signal"]
 
     def score_signals(self, signals):
         shape = signals.shape
@@ -114,11 +115,18 @@ class AlphaCFPool:
         daily = spearman(self.evaluate(left)["signal"], self.evaluate(right)["signal"])
         return (daily.abs() if absolute else daily).nanmean().item()
 
-    def equivalent(self, left, right):
+    def rank_equivalent(self, left, right):
         x, y = (self.evaluate(expr)["signal"] for expr in (left, right))
         return torch.equal(x.isfinite(), y.isfinite()) and (
             torch.allclose(x, y, rtol=0, atol=1e-6, equal_nan=True)
             or torch.allclose(x, -y, rtol=0, atol=1e-6, equal_nan=True))
+
+    def equivalent(self, left, right):
+        # Equal rankings alone do not imply interchangeable z-score regressors.
+        x, y = self.signal(left), self.signal(right)
+        return self.rank_equivalent(left, right) and (
+            torch.allclose(x, y, rtol=0, atol=1e-6)
+            or torch.allclose(x, -y, rtol=0, atol=1e-6))
 
     def signal_comparison(self, left, right):
         x, y = (self.evaluate(expr)["signal"] for expr in (left, right))
@@ -134,7 +142,7 @@ class AlphaCFPool:
         union = (masks[0] | masks[1]).sum().item()
         if not union:
             return None
-        if self.equivalent(left, right):
+        if self.rank_equivalent(left, right):
             return 0.0
         coverage = (masks[0] & masks[1]).sum().item() / union
         a, b = x.nan_to_num().double().flatten(), y.nan_to_num().double().flatten()
@@ -252,6 +260,8 @@ class AlphaCFPool:
         weights = _ols_weights(signals, self.target) if self.exprs else None
         combined = (signals * weights[:, None, None]).sum(0) if self.exprs else None
         return dict(exprs=[str(e) for e in self.exprs],
+                    signal_normalization=SIGNAL_NORMALIZATION,
                     weights=weights.tolist() if self.exprs else [],
-                    metrics=[{k: v for k, v in self.evaluate(e).items() if k != "signal"} for e in self.exprs],
+                    metrics=[{k: v for k, v in self.evaluate(e).items()
+                              if k not in ("signal", "combination_signal")} for e in self.exprs],
                     utility=self.score_signals(combined.unsqueeze(0))[0].item() if self.exprs else 0.0)

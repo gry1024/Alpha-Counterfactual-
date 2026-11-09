@@ -61,6 +61,7 @@ def test(args, source):
         "--expressions_file", str(source.resolve()), "--instruments", args.instrument,
         "--train_end_year", "2021", "--label_days", str(args.horizon), "--cuda", str(args.cuda),
         "--seed", str(args.seed), "--n_factors", str(args.n_factors), "--chunk_size", str(args.chunk_size),
+        "--preserve-cuda-visible-devices",
         "--use_weights", "True", "--metrics_file", str(metrics_path.resolve())],
         cwd=root, env=env, check=True)
     round_id = int(source.stem.removeprefix("pool_")) if source.stem.startswith("pool_") else args.rounds

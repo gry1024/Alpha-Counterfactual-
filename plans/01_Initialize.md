@@ -25,7 +25,7 @@ pool.initialize(candidates)   # 校验数量/规范公式唯一性；保持全�
 
 ## 1.2 Train 评价
 
-`AlphaCFPool.evaluate` 分块调用现有 `expr.evaluate`，用平均并列秩映射到 `rank/(N-1)-0.5`；缓存每个因子的 signal、signed RankIC、cost。
+`AlphaCFPool.evaluate` 分块调用现有 `expr.evaluate`，用平均并列秩映射到 `rank/(N-1)-0.5`；缓存排名 signal、z-score combination_signal、signed RankIC、cost；OLS 和所有组合贡献统一使用 combination_signal。Train 与回测共享 alpha_cf.normalization.zscore，以 float64 计算当日有限截面的均值/总体标准差，非有限原值视作缺失，缺失与零方差曝光填 0。
 
 - `R(f)=mean_daily_Spearman(signal, horizon 日前向收益)`，原始符号保留，个体质量用 `|R|`。分母包含全部标签有效日期，因子无变化或无法计算的 IC 计 0；标签无效日期不计入。
 - `C_cost=(1-mean_daily_Spearman(signal_t,signal_{t-1}))/2`，仅为排序换手 proxy。

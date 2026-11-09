@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 from .alpha_pool import AlphaCFPool
 from .expression import parse
 from .prompt import PROMPT_EVOLUTION_OBSERVED, PROMPT_INTERVENTION
-from .trainer import AlphaCFTrainer
+from .trainer import AlphaCFTrainer, LLMUnavailable
 
 
 class SelectionTests(unittest.TestCase):
@@ -113,6 +113,24 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(trainer.lineage[0]["child_description"], "An edit")
         self.assertEqual(trainer.memory["f0"][0]["decision"]["candidates"],
                          [dict(expression=str(self.a), description="An edit", evidence_refs=[], admitted=True)])
+
+    def test_exhausted_invalid_response_retains_parent_and_finishes_round(self):
+        trainer = self.make_trainer()
+        trainer.initialize = Mock()
+        trainer.select_parents = Mock(return_value=[self.parent])
+        trainer.reasoning_context = Mock(return_value={})
+        trainer.ask = Mock(return_value={})
+        trainer.reason_about = Mock(return_value={})
+        trainer.evolve = Mock(side_effect=LLMUnavailable("Invalid evidence_refs after 5 attempts"))
+        self.pool.utility = Mock(return_value=0.1)
+        with redirect_stdout(StringIO()):
+            trainer.train([])
+        self.assertIs(self.pool.exprs[0], self.parent)
+        self.assertEqual(trainer.memory["f0"], [])
+        events = [call.args[0] for call in trainer.record.call_args_list]
+        self.assertIn("llm_parent_skipped", events)
+        self.assertIn("update", events)
+        trainer.save.assert_called_once()
 
     def test_prediction_error_uses_flat_band(self):
         self.args.no_cf_evidence = self.args.no_pool_credit = False

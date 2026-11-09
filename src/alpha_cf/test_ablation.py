@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 from .ablation import MEASUREMENTS, PRESETS, configure, feedback_view
 from .prompt import PROMPT_EVOLUTION, PROMPT_EVOLUTION_UNREVISED, PROMPT_REASONING
-from .trainer import AlphaCFTrainer
+from .trainer import AlphaCFTrainer, LLMUnavailable
 
 
 EPS = dict(delta_ic=0.001, delta_pool=0.0001, distance=0.1)
@@ -168,7 +168,7 @@ class PresetTests(unittest.TestCase):
         context = dict(parent=dict(expression="$close", mechanisms=[]), historical_memory=[],
                        existing_expressions=[], selection_policy="shared", limits={})
         response(dict(offspring=[], updated_understanding="must not be accepted"))
-        with patch("builtins.print"), self.assertRaisesRegex(ValueError, "disabled"):
+        with patch("builtins.print"), self.assertRaisesRegex(LLMUnavailable, "disabled"):
             trainer.ask(PROMPT_EVOLUTION_UNREVISED, context)
         response(dict(offspring=[]))
         self.assertEqual(trainer.ask(PROMPT_EVOLUTION_UNREVISED, context), dict(offspring=[]))

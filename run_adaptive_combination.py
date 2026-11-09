@@ -313,11 +313,15 @@ def run(args):
         assert window == 'inf'
         window = float('inf')
 
-    os.environ["CUDA_VISIBLE_DEVICES"] = str(args.cuda)
+    # CF passes a logical index in its inherited CUDA visibility namespace.
+    # Other launchers retain the historical physical-index behavior by default.
+    preserve_devices = getattr(args, "preserve_cuda_visible_devices", False)
+    if not preserve_devices:
+        os.environ["CUDA_VISIBLE_DEVICES"] = str(args.cuda)
     use_cuda = torch.cuda.is_available() and int(args.cuda) >= 0
-    device = torch.device('cuda:0') if use_cuda else torch.device('cpu')
+    device = torch.device(f"cuda:{args.cuda if preserve_devices else 0}") if use_cuda else torch.device('cpu')
     def _dev(t):
-        return t.cuda() if use_cuda else t
+        return t.to(device) if use_cuda else t
     QLIB_PATH = "data/qlib_data/us_data_qlib_latest" if args.instruments == 'sp500' else "data/qlib_data/cn_data_rolling"
     # 1. Define Target and Load Data
     close = Feature(FeatureType.CLOSE)
@@ -394,13 +398,20 @@ def run(args):
         print(f"Loaded {len(expressions)} expressions.")
 
     if args.use_weights:
+        from alpha_cf.normalization import SIGNAL_NORMALIZATION, combine
+        metadata = {}
+        if args.expressions_file.endswith(".json"):
+            with open(args.expressions_file) as file:
+                metadata = json.load(file)
+        cf_zscore = metadata.get("signal_normalization") == SIGNAL_NORMALIZATION
         rows = []
-        weights = _dev(torch.tensor(weights))
+        weights = _dev(torch.tensor(weights, dtype=torch.float64) if cf_zscore else torch.tensor(weights))
         for name, start, end in (("Validation", valid_start_time, valid_end_time),
                                  ("Test", test_start_time, test_end_time)):
             data_split = StockData(instrument=args.instruments, start_time=start,
                                    end_time=end, qlib_path=QLIB_PATH, device=device)
-            prediction = exprs2tensor(expressions, data_split, normalize=True) @ weights
+            prediction = (combine(expressions, data_split, weights) if cf_zscore else
+                          exprs2tensor(expressions, data_split, normalize=True) @ weights)
             labels = exprs2tensor([target], data_split, normalize=False)
             daily_returns = exprs2tensor([return_target], data_split, normalize=False)
             metrics, ret_s = get_tensor_metrics(_dev(prediction), _dev(labels), _dev(daily_returns))
@@ -610,6 +621,8 @@ if __name__ == '__main__':
                         help="Rolling window size for factor evaluation. 'inf' for expanding window.")
     parser.add_argument('--label_days', type=int, default=20,
                         help="Number of days to label the target.")
+    parser.add_argument('--preserve-cuda-visible-devices', action='store_true',
+                        help='Interpret --cuda inside inherited CUDA_VISIBLE_DEVICES (CF subprocesses)')
     parser.add_argument('--use_weights', type=bool, default=False,
                         help="Whether to use weights for the factors.")
     parser.add_argument('--corr_threshold', type=float, default=0.95,
