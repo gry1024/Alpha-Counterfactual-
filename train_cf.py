@@ -22,7 +22,8 @@ from alpha_cf.alpha_pool import AlphaCFPool
 from alpha_cf.trainer import AlphaCFTrainer, save_json
 from alpha_cf.ablation import PRESETS, configure
 
-SPLITS = {"train": ("2015-01-01", "2021-12-31")}
+SPLITS = {"train": ("2015-01-01", "2021-12-31"),
+          "valid": ("2022-01-01", "2022-12-31"), "test": ("2023-05-01", "2026-04-30")}
 
 
 def load_data(args, split):
@@ -30,12 +31,14 @@ def load_data(args, split):
     calendar = pd.DatetimeIndex(pd.read_csv(Path(args.qlib_path) / "calendars/day.txt", header=None)[0])
     left = calendar.searchsorted(pd.Timestamp(start))
     right = calendar.searchsorted(pd.Timestamp(end), side="right")
-    if left < args.max_backtrack or calendar[-1] < pd.Timestamp(end):
-        raise ValueError(f"Dataset does not cover {split} plus history")
+    # Keep training labels inside the split. Held-out labels cover every evaluation date.
+    future = 0 if split == "train" else args.horizon
+    if left < args.max_backtrack or calendar[-1] < pd.Timestamp(end) or right + future > len(calendar):
+        raise ValueError(f"Dataset does not cover {split} with the required history and forward returns")
     data = StockData(instrument=args.instrument, start_time=str(calendar[left].date()),
                      end_time=str(calendar[right - 1].date()), max_backtrack_days=args.max_backtrack,
-                     max_future_days=0, device=torch.device(args.device), qlib_path=args.qlib_path)
-    if not pd.DatetimeIndex(data._dates).equals(calendar[left - args.max_backtrack:right]):
+                     max_future_days=future, device=torch.device(args.device), qlib_path=args.qlib_path)
+    if not pd.DatetimeIndex(data._dates).equals(calendar[left - args.max_backtrack:right + future]):
         raise ValueError("Loaded dates do not match the trading calendar")
     data.df_bak = None
     close = data.data[data.max_backtrack_days:, 1, :]
@@ -59,7 +62,7 @@ def test(args, source):
     env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(root / "src"), os.environ.get("PYTHONPATH", "")]))
     subprocess.run([sys.executable, str(root / "run_adaptive_combination.py"),
         "--expressions_file", str(source.resolve()), "--instruments", args.instrument,
-        "--train_end_year", "2021", "--label_days", str(args.horizon), "--cuda", str(args.cuda),
+        "--qlib-path", args.qlib_path, "--train_end_year", "2021", "--label_days", str(args.horizon), "--cuda", str(args.cuda),
         "--seed", str(args.seed), "--n_factors", str(args.n_factors), "--chunk_size", str(args.chunk_size),
         "--preserve-cuda-visible-devices",
         "--use_weights", "True", "--metrics_file", str(metrics_path.resolve())],
@@ -86,7 +89,7 @@ def plot(log_dir):
     axis = figure.subplots()
     returns = np.load(log_dir / "ret_s.npy")
     dates = pd.to_datetime(np.load(log_dir / "ret_s_dates.npy"))
-    axis.plot(dates, (1 + returns).cumprod() - 1)
+    axis.plot(dates, returns.cumsum())
     axis.set(title=f"Test (round {round_id})", ylabel="Cumulative return")
     axis.grid(alpha=0.3)
     axis.tick_params(axis="x", rotation=30)
@@ -103,11 +106,13 @@ def train(args):
     pool = AlphaCFPool(data, target, args)
     trainer = AlphaCFTrainer(pool, args, log_dir)
     seeds = json.loads(Path(args.start_pool).read_text())["exprs"]
-    trainer.train(seeds, on_round=lambda step: test(args, log_dir / f"pool_{step}.json"))
+    trainer.train(seeds)
     del trainer, data, target
     release()
     del pool
     release()
+    for step in range(args.rounds + 1):
+        test(args, log_dir / f"pool_{step}.json")
 
 
 def main():
@@ -125,8 +130,7 @@ def main():
                               max_nodes=60, max_depth=10, max_backtrack=100, chunk_size=64,
                               llm_timeout=600, llm_attempts=5, llm_retry_wait=5, llm_max_tokens=65536, n_factors=20).items():
         parser.add_argument("--" + name.replace("_", "-"), type=int, default=default, dest=name)
-    for name, default in dict(alpha=5.0, beta=800.0, gamma=2.0, cost_weight=2.0, temperature=0.5, correlation_threshold=0.8,
-                              eps_ic=1e-3, eps_pool=1e-4, eps_distance=0.1).items():
+    for name, default in dict(alpha=1.0, beta=160.0, gamma=0.4, cost_weight=0.4, temperature=0.5, correlation_threshold=0.8).items():
         parser.add_argument("--" + name.replace("_", "-"), type=float, default=default, dest=name)
     for name in ("no-cf-evidence", "no-pool-credit", "no-memory", "no-pool-selection", "no-prediction"):
         parser.add_argument("--" + name, action="store_true")
@@ -138,12 +142,13 @@ def main():
         saved = json.loads(Path(source).read_text())
         config = saved.get("args") or json.loads((Path(source).parent / "args.json").read_text())
         config.setdefault("reasoning_workers", config.get("diagnosis_workers", args.reasoning_workers))
-        config.update(cuda=args.cuda, test_only=args.test_only, qlib_path=args.qlib_path)
+        config.update(cuda=args.cuda, test_only=args.test_only, qlib_path=args.qlib_path or config.get("qlib_path"))
         args = argparse.Namespace(**{k: config.get(k, v) for k, v in vars(args).items()})
     if args.llm_only:
         args.no_cf_evidence = args.no_pool_credit = args.no_memory = args.no_pool_selection = True
     try:
-        configure(args)
+        if not source:
+            configure(args)
     except ValueError as exc:
         parser.error(str(exc))
     weights = np.array([args.alpha, args.beta, args.gamma, args.cost_weight])

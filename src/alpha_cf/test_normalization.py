@@ -67,7 +67,7 @@ class NormalizationTests(unittest.TestCase):
         pool = self.make_pool()
         left, nonlinear, affine = Feature(0), Feature(0, power=3), Feature(0, scale=-5, shift=7)
         self.assertTrue(pool.rank_equivalent(left, nonlinear))
-        self.assertEqual(pool.signal_distance(left, nonlinear), 0.)
+        self.assertEqual(pool.edit_outcome(left, nonlinear)["delta_win_rate"], 0.)
         self.assertEqual(pool.evaluate(left)["reward"], pool.evaluate(nonlinear)["reward"])
         self.assertEqual(pool.evaluate(left)["cost"], pool.evaluate(nonlinear)["cost"])
         self.assertFalse(pool.equivalent(left, nonlinear))

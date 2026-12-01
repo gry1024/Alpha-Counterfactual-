@@ -246,7 +246,7 @@ def chunk_batch_spearmanr(x, y, chunk_size=100):
     spearmanr_list = torch.cat(spearmanr_list, dim=0)
     return spearmanr_list
 
-def get_tensor_metrics(x, y, y_ret, risk_free_rate=0.0):
+def get_tensor_metrics(x, y, y_ret, risk_free_rate=0.0, years=3):
     # Ensure tensors are 2D (days, stocks)
     if x.dim() > 2: x = x.squeeze(-1)
     if y.dim() > 2: y = y.squeeze(-1)
@@ -280,7 +280,7 @@ def get_tensor_metrics(x, y, y_ret, risk_free_rate=0.0):
         ric=ric_s_mean,
         ric_std=ric_s_std,
         ricir=ric_s_mean / ric_s_std,
-        ret=ret_s_mean * len(ret_s) / 3,
+        ret=ret_s_mean * len(ret_s) / years,
         ret_std=ret_s_std,
         retir=ret_s_mean / ret_s_std,
         ret_sharpe=ret_sharpe,
@@ -322,7 +322,8 @@ def run(args):
     device = torch.device(f"cuda:{args.cuda if preserve_devices else 0}") if use_cuda else torch.device('cpu')
     def _dev(t):
         return t.to(device) if use_cuda else t
-    QLIB_PATH = "data/qlib_data/us_data_qlib_latest" if args.instruments == 'sp500' else "data/qlib_data/cn_data_rolling"
+    QLIB_PATH = getattr(args, "qlib_path", None) or (
+        "data/qlib_data/us_data_qlib_latest" if args.instruments == "sp500" else "data/qlib_data/cn_data_rolling")
     # 1. Define Target and Load Data
     close = Feature(FeatureType.CLOSE)
     # 20-day forward return: long-horizon target used for IC / RIC and OLS regression.
@@ -414,7 +415,8 @@ def run(args):
                           exprs2tensor(expressions, data_split, normalize=True) @ weights)
             labels = exprs2tensor([target], data_split, normalize=False)
             daily_returns = exprs2tensor([return_target], data_split, normalize=False)
-            metrics, ret_s = get_tensor_metrics(_dev(prediction), _dev(labels), _dev(daily_returns))
+            metrics, ret_s = get_tensor_metrics(_dev(prediction), _dev(labels), _dev(daily_returns),
+                                                years=1 if name == "Validation" else 3)
             rows.append(metrics)
             prefix = "valid_ret_s" if name == "Validation" else "ret_s"
             output = os.path.dirname(args.expressions_file)
@@ -599,6 +601,7 @@ def run(args):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
+    parser.add_argument("--qlib-path", help="Qlib dataset directory")
     parser.add_argument('--expressions_file', type=str, required=True,
                         help='Path to a JSON file containing a list of alpha expressions.')
     parser.add_argument('--metrics_file', type=str, default=None,

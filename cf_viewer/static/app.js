@@ -47,9 +47,12 @@ const eventNames = {
   invalid_llm_response: "响应校验失败",
   understanding: "初始理解",
   understanding_update: "更新理解",
+  edit_proposals: "干预提案",
+  faithfulness: "预测与实测排名一致性",
   mechanism: "反事实实测",
   invalid_mechanism: "干预无效",
   proposal: "新因子提案",
+  candidate: "可执行候选因子",
   factor: "因子评价",
   replacement: "替换决策",
   update: "轮次结束",
@@ -326,7 +329,7 @@ function parentDetail(expr) {
     { id, decision, member, chain } = parentInfo(expr);
   const understanding = es.find((e) => e.event === "understanding");
   const updated = es.find((e) => e.event === "understanding_update");
-  return `<div class="panel-head"><h2>${esc(id)} <small class="muted">${esc(chain || "")} 因子链</small></h2>${chain ? `<button data-chain="${esc(chain)}">查看谱系 ↗</button>` : ""}</div>${formula(expr)}<div class="flow"><span>① 选择 · ${member.source === "low_contribution" ? "低贡献" : "随机/其他"}</span><span class="sep">→</span><span>② 干预 · ${es.filter((e) => e.event === "mechanism").length}</span><span class="sep">→</span><span>③ 提案 · ${es.filter((e) => e.event === "proposal").length}</span><span class="sep">→</span><span class="done">④ ${decision?.child ? "替换" : decision ? "保留" : "未完成"}</span></div><div class="note">删除贡献 ${signed(member.deletion_credit)} · ${esc(decision ? reasons[decision.reason] || decision.reason : "尚无替换决策")} ${decision?.child_id ? `→ ${esc(decision.child_id)}` : ""}</div><div class="tabs">${[
+  return `<div class="panel-head"><h2>${esc(id)} <small class="muted">${esc(chain || "")} 因子链</small></h2>${chain ? `<button data-chain="${esc(chain)}">查看谱系 ↗</button>` : ""}</div>${formula(expr)}<div class="flow"><span>① 选择 · ${member.source === "low_contribution" ? "低贡献" : "随机/其他"}</span><span class="sep">→</span><span>② 干预 · ${es.filter((e) => e.event === "mechanism").length}</span><span class="sep">→</span><span>③ 提案 · ${es.filter((e) => e.event === "proposal").length}</span><span class="sep">→</span><span class="done">④ ${decision?.child ? "替换" : decision ? "保留" : "未完成"}</span></div><div class="note">删除贡献 ${signed(member.deletion_credit)} · ${esc(decision ? reasons[decision.reason] || decision.reason || (decision.child ? "替换父因子" : "保留父因子") : "尚无替换决策")} ${decision?.child_id ? `→ ${esc(decision.child_id)}` : ""}</div><div class="tabs">${[
     ["evidence", "理解与反事实"],
     ["candidates", "子代与评分"],
     ["llm", "LLM 全记录"],
@@ -356,6 +359,10 @@ function parentDetail(expr) {
 function mechanism(e) {
   const p = e.proposal || e;
   const invalid = e.event === "invalid_mechanism";
+  if (!invalid && ("pn" in e || "pn_rank" in e)) {
+    const outcomes = [["pn", "PN · 原有胜日转负"], ["ps", "PS · 原有负日转胜"]];
+    return `<section class="evidence" id="mechanism-${esc(e.id)}"><h3>${tag(e.id)} AST 路径 ${esc(pretty(e.path))}</h3><p>${esc(e.claim)}</p>${formula(e.counterfactual)}<div class="evidence-grid">${outcomes.map(([key, label]) => `<div><span>${label}</span><strong class="num">${pct(e[key])}</strong><small>预测排名 ${num(e[key + "_rank"], 0)}</small></div>`).join("")}</div>${raw(e, "机制全部字段")}</section>`;
+  }
   const fields = [
     ["delta_ic", "Δ |RankIC|", "delta_cf"],
     ["delta_pool", "Δ Pool", "pool_credit"],
@@ -368,8 +375,11 @@ function candidates(expr) {
     { decision } = parentInfo(expr);
   const proposals = es.filter((e) => e.event === "proposal");
   if (!proposals.length)
-    return `<div class="empty">没有子代提案${decision ? " · " + esc(reasons[decision.reason] || decision.reason) : ""}</div>`;
-  return `${decision ? `<p class="small muted">父因子评分 ${num(decision.parent_score, 6)} · 父因子等价组评分 ${num(decision.parent_group_score, 6)} · 子代在 Train 上竞争</p>` : ""}${proposals
+    return `<div class="empty">没有子代提案${decision ? " · " + esc(reasons[decision.reason] || decision.reason || (decision.child ? "替换父因子" : "保留父因子")) : ""}</div>`;
+  const v3 = current.pool?.search_policy === "alphacream_v3" || decision?.candidates?.some((c) => "ic" in c);
+  const scoreFields = [[v3 ? "ic" : "reward", v3 ? "IC" : "RankIC"], ["pool_credit", "Pool credit"],
+    ["max_correlation", "相关性"], ["cost", "Cost"], ["complexity", "复杂度"], ["score", "评分"]];
+  return `${decision ? `<p class="small muted">父因子评分 ${num(decision.parent_score, 6)}${"parent_group_score" in decision ? ` · 父因子等价组评分 ${num(decision.parent_group_score, 6)}` : ""} · 子代在 Train 上竞争</p>` : ""}${proposals
     .map((p, i) => {
       const c = decision?.candidates?.find(
         (c) => c.expression === p.expression,
@@ -380,12 +390,13 @@ function candidates(expr) {
       const admitted = decision?.child === p.expression;
       return `<section class="evidence"><h3>子代 ${i + 1} ${tag(admitted ? "入池 " + (decision.child_id || "") : invalid ? "无效" : !c ? "未进入候选评分" : "未入池", invalid ? "bad" : admitted ? "" : "warn")}</h3>${formula(p.expression)}<p class="prose" style="margin-top:10px">${esc(p.description)}</p><div class="controls" style="margin:10px 0">${(p.evidence_refs || []).map((id) => `<button data-evidence="${esc(id)}">证据 ${esc(id)} ↗</button>`).join("") || '<span class="small muted">探索提案，无直接证据引用</span>'}</div>${
         c
-          ? `<div class="table-wrap"><table><thead><tr><th>RankIC</th><th>Pool credit</th><th>相关性</th><th>Cost</th><th>复杂度</th><th>评分</th></tr></thead><tbody><tr>${["reward", "pool_credit", "max_correlation", "cost", "complexity", "score"].map((k) => `<td class="num">${num(c[k], k === "complexity" ? 0 : 6)}</td>`).join("")}</tr></tbody></table></div><div class="flow">${[
+          ? `<div class="table-wrap"><table><thead><tr>${scoreFields.map(([, label]) => `<th>${label}</th>`).join("")}</tr></thead><tbody><tr>${scoreFields.map(([k]) => `<td class="num">${num(c[k], k === "complexity" ? 0 : 6)}</td>`).join("")}</tr></tbody></table></div><div class="flow">${[
               ["correlation_ok", "相关性门槛"],
               ["credit_ok", "正贡献门槛"],
               ["representative", "等价组代表"],
               ["eligible", "可竞争"],
             ]
+              .filter(([key]) => key in c)
               .map(
                 ([k, t]) =>
                   `<span class="${c[k] === true ? "green" : c[k] === false ? "red" : ""}">${t} ${c[k] === true ? "✓" : c[k] === false ? "✕" : "—"}</span>`,
@@ -517,7 +528,7 @@ function historyView(chain) {
     (e) => e.chain_id === chain && e.round < state.round,
   );
   const mem = (memory[chain] || []).filter(
-    (e) => (e.decision?.round ?? Infinity) < state.round,
+    (e) => (e.round ?? e.decision?.round ?? Infinity) < state.round,
   );
   return `<p class="small muted">仅显示本轮之前的历史；模型当次实际收到的历史以 User prompt 为准。</p>${chainTimeline(steps)}${raw(mem, "此前记忆全部字段")}`;
 }

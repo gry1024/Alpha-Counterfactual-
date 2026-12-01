@@ -92,8 +92,19 @@ def parse(text, args, featured=True):
 
 def ablate(expr, mechanism, args):
     path = mechanism["path"]
-    at(expr, path)
+    if not isinstance(path, list):
+        raise ValueError("An edit path must be a list of child indices")
+    node = at(expr, path)
     baseline = parse(mechanism["replacement"], args, featured=False)
+    inputs = [str(getattr(node, k)) for k in children(node)]
+    other_inputs = [str(getattr(baseline, k)) for k in children(baseline)]
+    feature_edit = isinstance(node, E.Feature) and isinstance(baseline, E.Feature)
+    window_edit = type(node) is type(baseline) and hasattr(node, "_delta_time")
+    operator_edit = (type(node) is not type(baseline) and inputs and
+                     getattr(node, "_delta_time", None) == getattr(baseline, "_delta_time", None))
+    if not (str(baseline) in inputs or feature_edit or
+            (inputs == other_inputs and (window_edit or operator_edit))):
+        raise ValueError("Remove one operator or change one feature, window or operator")
     result = validate(replace(expr, path, baseline), args)
     if str(result) == str(expr):
         raise ValueError("Unchanged intervention")

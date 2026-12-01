@@ -1,6 +1,6 @@
-# AlphaCREAM: Counterfactual Reasoning and Evidence-Guided Evolution for Alpha Mining
+# AlphaCREAM: Counterfactual Reasoning for Evolutionary Alpha Mining
 
-[](#alphacream-counterfactual-reasoning-and-evidence-guided-evolution-for-alpha-mining)
+[](#alphacream-counterfactual-reasoning-for-evolutionary-alpha-mining)
 
 
 
@@ -13,16 +13,13 @@ This repository contains the official implementation of **AlphaCREAM**, a closed
 
 [](#-overview)
 
-AlphaCREAM runs six stages per evolutionary round on the Train split:
+The search starts from 50 seed formulas. In each training round:
 
-1. **Initial Pool Construction** — load a frozen 50-seed pool, preserve order, no re-selection.
-2. **Counterfactual Reasoning** — the LLM formulates up to 5 mechanism hypotheses, constructs counterfactual structural alternatives, and predicts their effects before evaluation.
-3. **Mechanism Evidence** — measure three pieces of evidence on full Train (`Δcf`, `C_pool`, `dist`). Evidence is *not* a disposal label.
-4. **Mechanism Memory** — per-chain persistence of parent understanding, evidence, and offspring decisions.
-5. **Direct Offspring Generation** — the same call returns `updated_understanding` plus 0–5 offspring grounded in this round's evidence.
-6. **Parent Replacement** — full-rank equivalence groups collapse to the simplest AST; at most one offspring replaces a parent.
+1. For each selected parent the model proposes up to five local edits and ranks them by expected necessity and sufficiency. An edit removes one operator or changes one feature, window, or operator.
+2. The parent and its edited variants run on the same trading days. Each formula is oriented by its own mean training RankIC. PN measures the share of parent wins lost after the edit, and PS the share of parent losses recovered. Faithfulness is the mean Spearman agreement between the two predicted and observed rankings. An empty conditioning set or undefined rank correlation is recorded as null.
+3. The model sees the tested edits and the history of the parent lineage and proposes up to five offspring. Equivalent signals reduce to the smallest formula. Slot selection uses standalone absolute IC, marginal pool RankIC, diversity, and signal stability. Its scores stay in the audit log.
 
-The final round's pool is forwarded verbatim to `run_adaptive_combination.py` — no separate final selection.
+The CSI300 ablations are selected with `--ablation`: `scalar-delta-only` (change in win rate), `no-commit`, `shuffled-feedback`, `no-memory`, and `no-pool-selection`. The default is `full`. The original design notes in `idea.md` and `plans/` document the earlier main-branch method.
 
 👉 Quick Start
 --------------
@@ -71,14 +68,14 @@ CN runs use `data/qlib_data/cn_data_rolling`; US runs require a separately prepa
 3. Run the pipeline:
 
 ```bash
-python train_cf.py --instrument csi300 --rounds 10
+python train_cf.py --instrument csi300 --rounds 20
 ```
 
 Logs are saved under `data/cf_logs/<timestamp>_<instrument>_<seed>_<model_name>`, using `OPENAI_MODEL_NAME`; `/` and `\` in model names become `_`.
 
 #### Factor Combination
 
-Initialization (round 0) and every completed round evaluate the saved pool with frozen Train weights on Validation (2022) and Test (2023-05-01–2026-04-30). Metrics go to `pool_<round>.metrics.json` and `res.txt`. `adaptive_combination.png` tracks both splits across rounds; `profit_curves.png` shows their latest cumulative returns. Evaluation does not affect search or pool updates.
+After search, each saved pool (rounds 0–20 by default) is evaluated on Validation (2022) and Test (2023-05-01–2026-04-30) using its frozen training weights. Metrics go to `pool_<round>.metrics.json` and `res.txt`. `adaptive_combination.png` tracks both splits across rounds; `profit_curves.png` shows their latest cumulative returns. Evaluation does not affect search or pool updates.
 
 To re-evaluate a saved pool:
 
@@ -89,6 +86,15 @@ python run_adaptive_combination.py \
     --train_end_year 2021 \
     --seed 0 \
     --use_weights True
+```
+
+For the candidate distribution in §4.4, provide the AlphaCREAM run directory and the complete, executable proposals from each baseline (one formula per line, including rejected proposals). The script writes one row per method and distinct factor and reports the share above both pooled baseline validation cutoffs. For §4.5 use the Test IC for each saved round in `res.txt`.
+
+```bash
+PYTHONPATH=src python -m alpha_cf.search_efficiency \
+    --candidates AlphaCREAM "data/cf_logs/<run>" \
+    --candidates AlphaSAGE sage_candidates.txt \
+    --candidates AlphaPROBE probe_candidates.txt
 ```
 
 ## Baseline 运行方式

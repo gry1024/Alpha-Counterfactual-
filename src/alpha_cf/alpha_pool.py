@@ -76,11 +76,18 @@ class AlphaCFPool:
             # Undefined factor IC contributes zero on every usable label day.
             if not daily.isfinite().any():
                 raise ValueError("Factor has no usable cross-sectional variation")
-            reward = daily[self.label_days].nan_to_num().mean().item()
+            daily = daily[self.label_days].nan_to_num()
+            reward = daily.mean().item()
+            # A zero mean has no preferred orientation; retain the expression's sign.
+            wins = daily > 0 if reward >= 0 else daily < 0
+            exposures = zscore(value)
+            ic = batch_pearsonr(exposures.masked_fill(~value.isfinite(), torch.nan),
+                                self.target.double())[self.label_days].mean().item()
             cost = (1 - spearman(signal[1:], signal[:-1]).nanmean().item()) / 2
-            if not np.isfinite([reward, cost]).all():
+            if not np.isfinite([reward, ic, cost]).all():
                 raise ValueError("Factor has no usable cross-sectional variation")
-            self.cache[key] = dict(signal=signal, combination_signal=zscore(value), reward=reward, ic=reward, cost=cost)
+            self.cache[key] = dict(signal=signal, combination_signal=exposures,
+                                   reward=reward, ic=ic, cost=cost, wins=wins)
         return self.cache[key]
 
     def signal(self, expr):
@@ -128,126 +135,54 @@ class AlphaCFPool:
             torch.allclose(x, y, rtol=0, atol=1e-6)
             or torch.allclose(x, -y, rtol=0, atol=1e-6))
 
-    def signal_comparison(self, left, right):
-        x, y = (self.evaluate(expr)["signal"] for expr in (left, right))
-        masks = x.isfinite(), y.isfinite()
-        union = (masks[0] | masks[1]).sum().item()
-        correlation = self.correlation(left, right)
-        return dict(coverage_change=(masks[0] ^ masks[1]).sum().item() / union if union else None,
-                    common_rank_correlation=correlation if np.isfinite(correlation) else None)
-
-    def signal_distance(self, left, right):
-        x, y = (self.evaluate(expr)["signal"] for expr in (left, right))
-        masks = x.isfinite(), y.isfinite()
-        union = (masks[0] | masks[1]).sum().item()
-        if not union:
-            return None
-        if self.rank_equivalent(left, right):
-            return 0.0
-        coverage = (masks[0] & masks[1]).sum().item() / union
-        a, b = x.nan_to_num().double().flatten(), y.nan_to_num().double().flatten()
-        norms = a.norm(), b.norm()
-        denom = norms[0] * norms[1]
-        correlation = (a.dot(b) / denom).clamp(-1, 1).abs().item() if denom > 0 else float(norms[0] == norms[1])
-        # A tiny numerical error must not label unequal full rankings exactly equivalent.
-        return max(float(np.clip(1.0 - coverage * correlation, 0, 1)), np.finfo(float).eps)
+    def edit_outcome(self, parent, edited):
+        """Paired daily wins on the same training dates, oriented once per formula."""
+        before = self.evaluate(parent)["wins"]
+        after = self.evaluate(edited)["wins"]
+        return dict(pn=(~after[before]).double().mean().item() if before.any() else None,
+                    ps=after[~before].double().mean().item() if (~before).any() else None,
+                    delta_win_rate=(after.double() - before.double()).mean().item())
 
     def replace_parent(self, parent, offspring):
-        index = next(i for i, e in enumerate(self.exprs) if str(e) == str(parent))
+        index = next(i for i, expr in enumerate(self.exprs) if str(expr) == str(parent))
         peers = self.exprs[:index] + self.exprs[index + 1:]
-        existing = {str(e) for e in self.exprs}
-        children = [c for c in {str(c): c for c in offspring}.values() if str(c) not in existing]
-        if getattr(self.args, "no_pool_selection", False):
-            drawn = random.choice(children) if children else None
-            winner, error = drawn, None
-            # Only the drawn formula is measured, after the random decision. An
-            # unusable draw retains the parent without resampling or quality gates.
-            if drawn is not None:
-                try:
-                    self.evaluate(drawn)
-                except (ValueError, IndexError) as exc:
-                    winner, error = None, str(exc)
-            if winner is not None:
-                self.exprs[index] = winner
-            return dict(parent=str(parent), parent_score=None, parent_group_score=None,
-                        parent_components=None, selection_policy="uniform_random_v1",
-                        drawn_child=str(drawn) if drawn is not None else None,
-                        evaluation_error=error,
-                        reason="invalid_random_offspring" if error else "random_offspring"
-                               if winner is not None else "no_new_offspring",
-                        child=str(winner) if winner is not None else None,
-                        outcome="replaced" if winner is not None else "retained",
-                        candidates=[dict(expression=str(c), drawn=c is drawn,
-                                         selection_probability=1.0 / len(children)) for c in children])
+        existing = {str(expr) for expr in self.exprs}
+        children = {str(expr): expr for expr in offspring if str(expr) not in existing}
+        members = [parent, *children.values()]
+        random_admission = self.args.no_pool_selection
+        base_utility = None if random_admission else self.utility()
+        rows = []
+        for i, expr in enumerate(members):
+            metrics = self.evaluate(expr)
+            correlations = [self.correlation(expr, peer, absolute=True) for peer in peers]
+            max_corr = max((c if np.isfinite(c) else 1.0 for c in correlations), default=0.0)
+            # A simpler equivalent may take the parent's place even if its slot
+            # already exceeds the peer cap. The cap applies to new signals.
+            eligible = i == 0 or max_corr <= self.args.correlation_threshold or self.equivalent(expr, parent)
+            row = dict(expression=str(expr), complexity=complexity(expr),
+                       max_correlation=max_corr, eligible=eligible, score=None)
+            if eligible and not random_admission:
+                credit = self.utility(peers + [expr]) - base_utility if i else 0.0
+                row.update(pool_credit=credit, ic=metrics["ic"], cost=metrics["cost"])
+                row["score"] = (self.args.alpha * abs(metrics["ic"]) + self.args.beta * credit +
+                                self.args.gamma * (1 - max_corr) + self.args.cost_weight * (1 - metrics["cost"]))
+                if not np.isfinite(row["score"]):
+                    raise ValueError("Nonfinite pool selection score")
+            rows.append(row)
 
-        parent_nodes = complexity(parent)
-        pool_utility = self.utility(self.exprs)
-        for child in children:
-            self.evaluate(child)
-
-        # Diversity and C_pool are always measured against the peers (the pool excluding
-        # this parent), so S(f|P) never contains f itself.
-        def diversity(expr):
-            if not peers:
-                return 1.0
-            corr = max((c if np.isfinite(c) else 1.0
-                        for c in (self.correlation(expr, peer, absolute=True) for peer in peers)),
-                       default=0.0)
-            return 1.0 - corr
-
-        def c_pool(expr):
-            # Both pools fit and evaluate on the complete Train dataset.
-            return 0.0 if str(expr) == str(parent) else self.utility(peers + [expr]) - pool_utility
-
-        distance = {str(child): self.signal_distance(parent, child) for child in children}
-
-        weights = np.array([self.args.alpha, self.args.beta, self.args.gamma, self.args.cost_weight])
-        members = [parent] + children
-        rows = [[abs(self.evaluate(e)["reward"]), c_pool(e), diversity(e),
-                 1 - self.evaluate(e)["cost"]]
-                for e in members]
-
-        # Apply both update gates before canonicalizing equivalent children.
-        correlation_ok = [True] + [1.0 - row[2] <= self.args.correlation_threshold for row in rows[1:]]
-        credit_ok = [True] + [row[1] > 1e-6 for row in rows[1:]]
         representatives = []
-        allowed = [i for i in range(len(members)) if correlation_ok[i] and credit_ok[i]]
-        for i in sorted(allowed, key=lambda i: (complexity(members[i]), i)):
-            if not any(self.equivalent(members[i], members[j]) for j in representatives):
+        for i in sorted(range(len(members)), key=lambda j: rows[j]["complexity"]):
+            if rows[i]["eligible"] and not any(self.equivalent(members[i], members[j]) for j in representatives):
                 representatives.append(i)
-        values = np.asarray(rows, dtype=float)
-        if not np.isfinite(values).all():
-            raise ValueError("Nonfinite selection components")
-        if not np.isfinite(weights).all() or (weights < 0).any() or not (weights > 0).any():
-            raise ValueError("Selection weights must be finite, nonnegative and not all zero")
-        scores = values @ weights
-        parent_score = scores[0]
-        parent_rep = next(i for i in representatives if self.equivalent(parent, members[i]))
-        best = max(representatives, key=lambda i: (scores[i], -complexity(members[i]), -i))
-        selected = best if scores[best] > scores[parent_rep] else parent_rep
-        winner = members[selected] if selected != 0 else None
-        candidates = []
-
-        for i, (child, row, score) in enumerate(zip(children, rows[1:], scores[1:]), 1):
-            candidates.append(dict(expression=str(child), reward=self.evaluate(child)["reward"],
-                                   complexity=complexity(child), max_correlation=1.0 - row[2],
-                                   pool_credit=row[1], cost=self.evaluate(child)["cost"],
-                                   signal_distance=distance[str(child)], score=float(score),
-                                   correlation_ok=bool(correlation_ok[i]), credit_ok=bool(credit_ok[i]),
-                                   representative=i in representatives,
-                                   eligible=bool(i in representatives and (i == parent_rep or score > scores[parent_rep]))))
-        if winner is not None:
-            self.exprs[index] = winner
-        return dict(parent=str(parent), parent_reward=self.evaluate(parent)["reward"],
-                    parent_complexity=parent_nodes, parent_score=float(parent_score),
-                    parent_components=rows[0],
-                    parent_group_score=float(scores[parent_rep]),
-                    reason=("equivalent_simplification" if winner is not None and selected == parent_rep else "score_improvement"
-                            if winner is not None else "no_new_offspring" if not children else "correlation_threshold"
-                            if not any(correlation_ok[1:]) else "pool_credit_threshold"
-                            if len(allowed) == 1 else "no_score_improvement"),
-                    child=str(winner) if winner is not None else None,
-                    outcome="replaced" if winner is not None else "retained", candidates=candidates)
+        for i, row in enumerate(rows):
+            row["representative"] = i in representatives
+        if random_admission:
+            best = random.choice(representatives)
+        else:
+            best = max(representatives, key=lambda i: (rows[i]["score"], -rows[i]["complexity"]))
+        self.exprs[index] = members[best]
+        return dict(parent=str(parent), parent_score=rows[0]["score"], child=str(members[best]) if best else None,
+                    outcome="replaced" if best else "retained", candidates=rows[1:])
 
     def keep(self, exprs):
         keys = {str(e) for e in exprs}
@@ -263,5 +198,5 @@ class AlphaCFPool:
                     signal_normalization=SIGNAL_NORMALIZATION,
                     weights=weights.tolist() if self.exprs else [],
                     metrics=[{k: v for k, v in self.evaluate(e).items()
-                              if k not in ("signal", "combination_signal")} for e in self.exprs],
+                              if k not in ("signal", "combination_signal", "wins")} for e in self.exprs],
                     utility=self.score_signals(combined.unsqueeze(0))[0].item() if self.exprs else 0.0)
