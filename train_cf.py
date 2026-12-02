@@ -183,8 +183,19 @@ def main():
     mode.add_argument("--candidates", action="append", nargs=2, metavar=("METHOD", "PATH"),
                       help="Evaluate all proposals from a run directory or a text file (paper §4.4)")
     parser.add_argument("--output", default="factor_metrics.csv", help="Candidate metrics CSV")
-    parser.add_argument("--ablation", default="full", choices=(
-        "full", "scalar-delta-only", "no-commit", "shuffled-feedback", "no-memory", "no-pool-selection"))
+    switches = {
+        "scalar-delta-only": "Show only the change in training win rate for each edit",
+        "no-commit": "Propose edits without predicting PN and PS ranks",
+        "shuffled-feedback": "Shuffle measured outcomes among edits in the same round",
+        "no-memory": "Use current evidence without saving lineage memory",
+        "no-pool-selection": "Draw uniformly from eligible slot candidates",
+    }
+    for name, description in switches.items():
+        flags = ["--" + name]
+        if name == "no-commit":
+            flags.append("--no-prediction")  # v2 spelling
+        parser.add_argument(*flags, action="store_true", help=description)
+    parser.add_argument("--ablation", choices=("full", *switches), help=argparse.SUPPRESS)
     parser.add_argument("--reasoning-workers", "--diagnosis-workers", dest="reasoning_workers", type=int, default=5)
     for name, default in dict(seed=0, cuda=0, rounds=20, parents=10,
                               pool_capacity=50, horizon=20,
@@ -199,10 +210,14 @@ def main():
         saved = json.loads(Path(source).read_text())
         config = saved.get("args") or json.loads((Path(source).parent / "args.json").read_text())
         config.setdefault("reasoning_workers", config.get("diagnosis_workers", args.reasoning_workers))
+        config.setdefault("no_commit", config.get("no_prediction", False))
         config.update(cuda=args.cuda, test_only=args.test_only, qlib_path=args.qlib_path or config.get("qlib_path"))
         args = argparse.Namespace(**{k: config.get(k, v) for k, v in vars(args).items()})
+    if args.ablation in switches:  # Older v3 commands and saved configurations used one name.
+        setattr(args, args.ablation.replace("-", "_"), True)
+    args.ablation = "+".join(name for name in switches if getattr(args, name.replace("-", "_"))) or "full"
     weights = np.array([args.alpha, args.beta, args.gamma, args.cost_weight])
-    if not np.isfinite(weights).all() or (weights < 0).any() or (args.ablation != "no-pool-selection" and not (weights > 0).any()):
+    if not np.isfinite(weights).all() or (weights < 0).any() or (not args.no_pool_selection and not (weights > 0).any()):
         parser.error("Score weights must be finite, nonnegative and not all zero")
     if args.rounds < 0 or min(args.parents,
             args.pool_capacity, args.horizon, args.chunk_size, args.n_factors, args.reasoning_workers, args.llm_timeout, args.llm_attempts, args.llm_retry_wait, args.llm_max_tokens) < 1:

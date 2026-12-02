@@ -152,7 +152,7 @@ class AlphaCFPool:
         existing = {str(expr) for expr in self.exprs}
         children = {str(expr): expr for expr in offspring if str(expr) not in existing}
         members = [parent, *children.values()]
-        random_admission = self.args.ablation == "no-pool-selection"
+        random_admission = self.args.no_pool_selection
         base_utility = None if random_admission else self.utility()
         rows = []
         for i, expr in enumerate(members):

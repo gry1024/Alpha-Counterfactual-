@@ -19,7 +19,17 @@ The search starts from 50 seed formulas. In each training round:
 2. The parent and its edited variants run on the same trading days. Each formula is oriented by its own mean training RankIC. PN measures the share of parent wins lost after the edit, and PS the share of parent losses recovered. Faithfulness is the mean Spearman agreement between the two predicted and observed rankings. An empty conditioning set or undefined rank correlation is recorded as null.
 3. The model sees the tested edits and the history of the parent lineage and proposes up to five offspring. Equivalent signals reduce to the smallest formula. Slot selection uses standalone absolute IC, marginal pool RankIC, diversity, and signal stability. Its scores stay in the audit log.
 
-The CSI300 ablations are selected with `--ablation`: `scalar-delta-only` (change in win rate), `no-commit`, `shuffled-feedback`, `no-memory`, and `no-pool-selection`. The default is `full`. The original design notes in `idea.md` and `plans/` document the earlier main-branch method.
+Run the full model with `python train_cf.py`. For the five CSI300 ablations in §4.3, run each command separately.
+
+```bash
+python train_cf.py --scalar-delta-only
+python train_cf.py --no-commit          # also accepts the v2 spelling --no-prediction
+python train_cf.py --shuffled-feedback
+python train_cf.py --no-memory
+python train_cf.py --no-pool-selection
+```
+
+The switches can also be combined. For example, `python train_cf.py --no-commit --no-memory` disables both advance rankings and lineage memory. The original design notes in `idea.md` and `plans/` document the earlier main-branch method.
 
 👉 Quick Start
 --------------

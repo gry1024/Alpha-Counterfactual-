@@ -240,7 +240,7 @@ class AlphaCFTrainer:
                     raise ValueError("Repeated counterfactual")
                 row = dict(id=f"m{i}", factor=str(parent), path=proposal["path"],
                            replacement=proposal["replacement"], counterfactual=str(changed), claim=proposal["claim"])
-                if self.args.ablation != "no-commit":
+                if not self.args.no_commit:
                     row.update(pn_rank=proposal["pn_rank"], ps_rank=proposal["ps_rank"])
                 row.update(self.pool.edit_outcome(parent, changed))
                 seen.add(str(changed))
@@ -251,25 +251,27 @@ class AlphaCFTrainer:
         self.record("faithfulness", factor=str(parent), proposed=len(proposals), evaluated=sum("pn" in row for row in evidence),
                     score=faithfulness(evidence) if len(evidence) == len(proposals) else None)
         for row in evidence:
-            if self.args.ablation == "scalar-delta-only":
+            if self.args.scalar_delta_only:
                 del row["pn"], row["ps"]
             else:
                 del row["delta_win_rate"]
         return dict(expression=str(parent), mechanisms=evidence)
 
     def shuffle_feedback(self, evidence):
-        # Rotate measured pairs across edits with the same defined denominators.
+        # Rotate the visible outcomes among edits with the same defined measurements.
+        fields = ("delta_win_rate",) if self.args.scalar_delta_only else ("pn", "ps")
         groups = defaultdict(list)
         for _, parent in evidence:
             for row in parent["mechanisms"]:
-                groups[row["pn"] is None, row["ps"] is None].append(row)
+                groups[tuple(row[key] is None for key in fields)].append(row)
         rng = random.Random(f"{self.args.seed}:{self.step}")
         for rows in groups.values():
             rng.shuffle(rows)
-            pairs = [(row["pn"], row["ps"]) for row in rows]
+            outcomes = [tuple(row[key] for key in fields) for row in rows]
             for i, row in enumerate(rows):
                 donor = (i + 1) % len(rows)
-                row["pn"], row["ps"] = pairs[donor] if len(rows) > 1 else (None, None)
+                values = outcomes[donor] if len(rows) > 1 else (None,) * len(fields)
+                row.update(zip(fields, values))
                 self.record("feedback_shuffle", factor=row["factor"], edit=row["id"],
                             source=[rows[donor]["factor"], rows[donor]["id"]] if len(rows) > 1 else None)
 
@@ -307,7 +309,7 @@ class AlphaCFTrainer:
         payload["split"] = "train"
         payload["ablation"] = self.args.ablation
         payload["search_policy"] = "alphacream_v3"
-        payload["selection_policy"] = "uniform_eligible" if self.args.ablation == "no-pool-selection" else "scored_v3"
+        payload["selection_policy"] = "uniform_eligible" if self.args.no_pool_selection else "scored_v3"
         payload["factor_ids"] = [self.factor_ids[str(e)] for e in self.pool.exprs]
         payload["chain_ids"] = [self.chain_ids[str(e)] for e in self.pool.exprs]
         payload["visits"] = dict(self.visits)
@@ -318,7 +320,7 @@ class AlphaCFTrainer:
 
     def train(self, seeds):
         self.initialize(seeds)
-        prompt = PROMPT_INTERVENTION if self.args.ablation == "no-commit" else PROMPT_REASONING
+        prompt = PROMPT_INTERVENTION if self.args.no_commit else PROMPT_REASONING
         for step in range(1, self.args.rounds + 1):
             self.step = step
             started = time.monotonic()
@@ -338,7 +340,7 @@ class AlphaCFTrainer:
                         continue
                     evidence.append((parent, self.reason_about(parent, reasoning)))
                     self.pool.keep(self.pool.exprs)
-            if self.args.ablation == "shuffled-feedback":
+            if self.args.shuffled_feedback:
                 self.shuffle_feedback(evidence)
             previous_children, added = [], []
             for i, (parent_expr, parent) in enumerate(evidence, 1):
@@ -370,7 +372,7 @@ class AlphaCFTrainer:
                     added.append(decision["child"])
                 self.lineage.append(decision)
                 # Selection scores are never returned to the LLM; memory keeps only the outcome.
-                if self.args.ablation != "no-memory":
+                if not self.args.no_memory:
                     self.memory[chain_id].append(dict(parent=parent, round=step,
                         outcome=decision["outcome"], retained=decision["child"] or decision["parent"]))
                 self.record("replacement", **decision)
