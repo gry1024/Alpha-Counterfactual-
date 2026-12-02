@@ -91,7 +91,7 @@ python run_adaptive_combination.py \
 For the candidate distribution in §4.4, provide the AlphaCREAM run directory and the complete, executable proposals from each baseline (one formula per line, including rejected proposals). The script writes one row per method and distinct factor and reports the share above both pooled baseline validation cutoffs. For §4.5 use the Test IC for each saved round in `res.txt`.
 
 ```bash
-PYTHONPATH=src python -m alpha_cf.search_efficiency \
+python train_cf.py --cuda -1 \
     --candidates AlphaCREAM "data/cf_logs/<run>" \
     --candidates AlphaSAGE sage_candidates.txt \
     --candidates AlphaPROBE probe_candidates.txt

@@ -18,9 +18,10 @@ import pandas as pd
 import torch
 from dotenv import load_dotenv
 from alphagen_qlib.stock_data import StockData
-from alpha_cf.alpha_pool import AlphaCFPool
+from alphagen.utils.correlation import batch_pearsonr, batch_ret, batch_sharpe_ratio
+from alpha_cf.alpha_pool import AlphaCFPool, spearman, zscore
+from alpha_cf.expression import parse
 from alpha_cf.trainer import AlphaCFTrainer, save_json
-from alpha_cf.ablation import PRESETS, configure
 
 SPLITS = {"train": ("2015-01-01", "2021-12-31"),
           "valid": ("2022-01-01", "2022-12-31"), "test": ("2023-05-01", "2026-04-30")}
@@ -80,7 +81,7 @@ def test(args, source):
 
 def plot(log_dir):
     from matplotlib.figure import Figure
-    from alpha_cf.plot import plot_metrics
+    from utils.plot_metrics import plot_metrics
 
     history = pd.read_json(log_dir / "res.txt", lines=True)
     plot_metrics(history, log_dir / "adaptive_combination.png")
@@ -107,12 +108,69 @@ def train(args):
     trainer = AlphaCFTrainer(pool, args, log_dir)
     seeds = json.loads(Path(args.start_pool).read_text())["exprs"]
     trainer.train(seeds)
-    del trainer, data, target
-    release()
-    del pool
+    del trainer, pool, data, target
     release()
     for step in range(args.rounds + 1):
         test(args, log_dir / f"pool_{step}.json")
+
+
+def candidates(source):
+    if source.is_file():
+        # One executable proposal per line, including those rejected by pool selection.
+        yield from filter(None, map(str.strip, source.read_text().splitlines()))
+        return
+    for path in sorted(source.glob("round_*.jsonl")):
+        with path.open() as log:
+            for line in log:
+                event = json.loads(line)
+                if event["event"] == "candidate":
+                    yield event["expression"]
+
+
+@torch.no_grad()
+def evaluate_candidates(args):
+    """Compare the held-out IC and Sharpe of all distinct proposals (paper §4.4)."""
+    splits = {name: load_data(args, name) for name in SPLITS}
+    train_data, train_target = splits["train"]
+    held_out = {}
+    for name in ("valid", "test"):
+        data, target = splits[name]
+        close = data.data[data.max_backtrack_days:, 1, :]
+        returns = (close[1:] / close[:-1] - 1)[:len(target)]
+        valid = (close[1:] > 0) & (close[:-1] > 0)
+        held_out[name] = data, target, returns.masked_fill(~valid[:len(target)] | ~returns.isfinite(), torch.nan)
+
+    rows = []
+    for method, path in args.candidates:
+        seen = set()
+        for text in candidates(Path(path)):
+            expr = parse(text, args)
+            if str(expr) in seen:
+                continue
+            seen.add(str(expr))
+            train_signal = expr.evaluate(train_data)[:len(train_target)]
+            train_ic = spearman(train_signal, train_target)
+            if not train_ic.isfinite().any():
+                continue
+            sign = 1 if train_ic.nan_to_num().mean() >= 0 else -1
+            row = dict(method=method, expression=str(expr), orientation=sign)
+            for name, (data, target, returns) in held_out.items():
+                signal = sign * expr.evaluate(data)[:len(target)]
+                signal = signal.masked_fill(~signal.isfinite(), torch.nan)
+                scores = zscore(signal).masked_fill(~signal.isfinite(), torch.nan)
+                row[name + "_ic"] = batch_pearsonr(scores, target.double()).nan_to_num().mean().item()
+                row[name + "_sharpe"] = batch_sharpe_ratio(batch_ret(signal, returns)).item()
+            rows.append(row)
+    results = pd.DataFrame(rows)
+    methods = {name for name, _ in args.candidates}
+    if results.empty or set(results["method"]) != methods:
+        raise ValueError("Each method needs at least one executable candidate with a training signal")
+    baselines = results[results["method"] != "AlphaCREAM"]
+    ic, sharpe = baselines[["valid_ic", "valid_sharpe"]].quantile(.75)
+    results["above_both"] = (results.test_ic > ic) & (results.test_sharpe > sharpe)
+    results.to_csv(args.output, index=False)
+    print(f"Validation cutoffs: IC={ic:.6f}, Sharpe={sharpe:.6f}")
+    print(results.groupby("method").above_both.agg(["count", "sum", "mean"]))
 
 
 def main():
@@ -120,10 +178,13 @@ def main():
     parser.add_argument("--instrument", "--instruments", dest="instrument", default="csi300")
     parser.add_argument("--qlib-path")
     parser.add_argument("--start-pool", default="start_pool_simple.json")
-    parser.add_argument("--test-only", metavar="FINAL_JSON")
-    parser.add_argument("--ablation", choices=tuple(PRESETS),
-                        help="Controlled feedback ablation; defaults to full without legacy flags")
-    parser.add_argument("--feedback-seed", type=int, help="Independent feedback shuffle seed; defaults to seed")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--test-only", metavar="POOL_JSON")
+    mode.add_argument("--candidates", action="append", nargs=2, metavar=("METHOD", "PATH"),
+                      help="Evaluate all proposals from a run directory or a text file (paper §4.4)")
+    parser.add_argument("--output", default="factor_metrics.csv", help="Candidate metrics CSV")
+    parser.add_argument("--ablation", default="full", choices=(
+        "full", "scalar-delta-only", "no-commit", "shuffled-feedback", "no-memory", "no-pool-selection"))
     parser.add_argument("--reasoning-workers", "--diagnosis-workers", dest="reasoning_workers", type=int, default=5)
     for name, default in dict(seed=0, cuda=0, rounds=20, parents=10,
                               pool_capacity=50, horizon=20,
@@ -132,10 +193,6 @@ def main():
         parser.add_argument("--" + name.replace("_", "-"), type=int, default=default, dest=name)
     for name, default in dict(alpha=1.0, beta=160.0, gamma=0.4, cost_weight=0.4, temperature=0.5, correlation_threshold=0.8).items():
         parser.add_argument("--" + name.replace("_", "-"), type=float, default=default, dest=name)
-    for name in ("no-cf-evidence", "no-pool-credit", "no-memory", "no-pool-selection", "no-prediction"):
-        parser.add_argument("--" + name, action="store_true")
-    parser.add_argument("--llm-only", action="store_true",
-                        help="No numerical feedback or memory; random parents and offspring")
     args = parser.parse_args()
     source = args.test_only
     if source:
@@ -144,15 +201,8 @@ def main():
         config.setdefault("reasoning_workers", config.get("diagnosis_workers", args.reasoning_workers))
         config.update(cuda=args.cuda, test_only=args.test_only, qlib_path=args.qlib_path or config.get("qlib_path"))
         args = argparse.Namespace(**{k: config.get(k, v) for k, v in vars(args).items()})
-    if args.llm_only:
-        args.no_cf_evidence = args.no_pool_credit = args.no_memory = args.no_pool_selection = True
-    try:
-        if not source:
-            configure(args)
-    except ValueError as exc:
-        parser.error(str(exc))
     weights = np.array([args.alpha, args.beta, args.gamma, args.cost_weight])
-    if not np.isfinite(weights).all() or (weights < 0).any() or (not args.no_pool_selection and not (weights > 0).any()):
+    if not np.isfinite(weights).all() or (weights < 0).any() or (args.ablation != "no-pool-selection" and not (weights > 0).any()):
         parser.error("Score weights must be finite, nonnegative and not all zero")
     if args.rounds < 0 or min(args.parents,
             args.pool_capacity, args.horizon, args.chunk_size, args.n_factors, args.reasoning_workers, args.llm_timeout, args.llm_attempts, args.llm_retry_wait, args.llm_max_tokens) < 1:
@@ -169,6 +219,12 @@ def main():
     torch.manual_seed(args.seed)
     if args.test_only:
         test(args, Path(args.test_only).resolve())
+    elif args.candidates:
+        methods = [method for method, _ in args.candidates]
+        if "AlphaCREAM" not in methods or len(methods) < 2 or len(methods) != len(set(methods)):
+            parser.error("Supply AlphaCREAM and at least one distinct baseline")
+        args.max_nodes = args.max_depth = float("inf")  # Baselines use their own formula limits.
+        evaluate_candidates(args)
     else:
         train(args)
 

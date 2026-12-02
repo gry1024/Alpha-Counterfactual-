@@ -13,7 +13,7 @@ from alphagen.data.tree import ExpressionParser, InvalidExpressionException
 from alphagen_qlib.stock_data import StockData
 from alphagen.utils.correlation import batch_pearsonr, batch_spearmanr, batch_ret, batch_sharpe_ratio, batch_max_drawdown
 from gan.utils.builder import exprs2tensor
-from alpha_cf.plot import plot_metrics
+from utils.plot_metrics import plot_metrics
 
 from typing import List, Tuple, Optional, Set, Any
 from openai import OpenAI

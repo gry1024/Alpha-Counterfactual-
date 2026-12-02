@@ -216,7 +216,7 @@ def load_alpha_pool(raw) -> Tuple[List[Expression], List[float]]:
     else:
         weights = None
     if raw.get('expression_engine') == 'alphaagent_pandas_v1':
-        from alpha_cf.alphaagent_expression import AlphaAgentExpression
+        from alphagen_generic.alphaagent_expression import AlphaAgentExpression
         return [AlphaAgentExpression(s, raw.get('signal_start', '2015-01-01')) for s in exprs_raw], weights
     exprs = [eval(expr_raw.replace('open', 'open_').replace('$', '')) for expr_raw in exprs_raw]
     return exprs, weights
@@ -399,7 +399,7 @@ def run(args):
         print(f"Loaded {len(expressions)} expressions.")
 
     if args.use_weights:
-        from alpha_cf.normalization import SIGNAL_NORMALIZATION, combine
+        from alpha_cf.alpha_pool import SIGNAL_NORMALIZATION, combine
         metadata = {}
         if args.expressions_file.endswith(".json"):
             with open(args.expressions_file) as file:

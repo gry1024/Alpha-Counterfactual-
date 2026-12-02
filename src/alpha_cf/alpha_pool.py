@@ -5,7 +5,21 @@ import numpy as np
 import torch
 from alphagen.utils.correlation import batch_pearsonr
 from .expression import complexity
-from .normalization import SIGNAL_NORMALIZATION, zscore
+from alphagen.utils.pytorch_utils import normalize_by_day
+
+
+SIGNAL_NORMALIZATION = "daily_zscore_v1"
+
+
+def zscore(value):
+    # Double precision avoids overflow/underflow in cross-sectional variance.
+    # Nonfinite observations are missing; missing and zero-variance exposures become zero.
+    return normalize_by_day(value.double().masked_fill(~value.isfinite(), torch.nan))
+
+
+def combine(expressions, data, weights):
+    signals = torch.stack([zscore(expr.evaluate(data)) for expr in expressions], dim=-1)
+    return signals @ torch.as_tensor(weights, dtype=signals.dtype, device=signals.device)
 
 
 def rank(x):
@@ -42,13 +56,6 @@ def _ols_weights(signals, target):
     if not weights.isfinite().all():
         raise ValueError("OLS produced nonfinite coefficients")
     return weights
-
-
-def _ols_weighted_signal(signals, target, nan_to_num=0.0):
-    if signals.shape[0] == 0:
-        return None
-    weights = _ols_weights(signals, target)
-    return torch.nan_to_num((signals * weights[:, None, None]).sum(0), nan=nan_to_num)
 
 
 class AlphaCFPool:
@@ -94,21 +101,17 @@ class AlphaCFPool:
         # Fit, intervention credit and pool updates all use the same z-score exposures.
         return self.evaluate(expr)["combination_signal"]
 
-    def score_signals(self, signals):
-        shape = signals.shape
-        target = self.target.expand_as(signals).flatten(0, 1)
-        daily = spearman(signals.flatten(0, 1), target).reshape(shape[:2])
-        return daily.nanmean(1)
+    def fit(self, exprs):
+        """Fit on training exposures and score that same combination."""
+        if not exprs:
+            return [], 0.0
+        signals = torch.stack([self.signal(expr) for expr in exprs])
+        weights = _ols_weights(signals, self.target)
+        combined = (signals * weights[:, None, None]).sum(0)
+        return weights, spearman(combined, self.target).nanmean().item()
 
     def utility(self, exprs=None):
-        exprs = self.exprs if exprs is None else exprs
-        if not exprs:
-            return 0.0
-        signals = torch.stack([self.signal(expr) for expr in exprs])  # [N, T, S]
-        combined = _ols_weighted_signal(signals, self.target)
-        if combined is None:
-            return 0.0
-        return self.score_signals(combined.unsqueeze(0))[0].item()
+        return self.fit(self.exprs if exprs is None else exprs)[1]
 
     def initialize(self, candidates):
         if len(candidates) != self.args.pool_capacity or len({str(e) for e in candidates}) != len(candidates):
@@ -149,7 +152,7 @@ class AlphaCFPool:
         existing = {str(expr) for expr in self.exprs}
         children = {str(expr): expr for expr in offspring if str(expr) not in existing}
         members = [parent, *children.values()]
-        random_admission = self.args.no_pool_selection
+        random_admission = self.args.ablation == "no-pool-selection"
         base_utility = None if random_admission else self.utility()
         rows = []
         for i, expr in enumerate(members):
@@ -189,14 +192,10 @@ class AlphaCFPool:
         self.cache = {k: v for k, v in self.cache.items() if k in keys}
 
     def to_dict(self):
-        # Store actual OLS weights from the same regression the pool utility uses,
-        # so the saved JSON reflects the in-sample combination that produced U(P).
-        signals = torch.stack([self.signal(e) for e in self.exprs]) if self.exprs else None
-        weights = _ols_weights(signals, self.target) if self.exprs else None
-        combined = (signals * weights[:, None, None]).sum(0) if self.exprs else None
+        weights, utility = self.fit(self.exprs)
         return dict(exprs=[str(e) for e in self.exprs],
                     signal_normalization=SIGNAL_NORMALIZATION,
                     weights=weights.tolist() if self.exprs else [],
                     metrics=[{k: v for k, v in self.evaluate(e).items()
                               if k not in ("signal", "combination_signal", "wins")} for e in self.exprs],
-                    utility=self.score_signals(combined.unsqueeze(0))[0].item() if self.exprs else 0.0)
+                    utility=utility)

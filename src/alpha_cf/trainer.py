@@ -1,5 +1,5 @@
 """Counterfactual reasoning -> mechanism memory -> evolution -> pool update."""
-from collections import Counter
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 import json
@@ -12,7 +12,6 @@ import torch
 import httpx
 from openai import APIConnectionError, APIError, APIStatusError, OpenAI
 from .expression import ablate, complexity, parse, walk
-from .ablation import feedback_view
 from .alpha_pool import spearman
 from .prompt import PROMPT_HEAD, PROMPT_FEATURES_AND_OPERATORS, PROMPT_REASONING, PROMPT_INTERVENTION, PROMPT_EVOLUTION
 
@@ -23,10 +22,6 @@ class LLMUnavailable(RuntimeError):
 
 def save_json(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
-
-
-def metric(value):
-    return "unmeasured" if value is None else f"{value:+.6f}"
 
 
 def faithfulness(rows):
@@ -41,6 +36,43 @@ def faithfulness(rows):
     return score.item() if score.isfinite() else None
 
 
+def parse_reply(text, prompt, parent):
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
+    try:
+        response = json.loads(text)
+    except json.JSONDecodeError:
+        block = re.search(r"```(?:json)?\s*(.*?)\s*```", text, flags=re.S)
+        if not block:
+            raise
+        response = json.loads(block[1])
+    edits = prompt != PROMPT_EVOLUTION
+    key = "mechanisms" if edits else "offspring"
+    rows = response.get(key) if isinstance(response, dict) else None
+    if not isinstance(rows, list) or len(rows) > 5:
+        raise ValueError(f"Expected up to five {key}")
+    fields = ("replacement", "claim") if edits else ("expression", "description")
+    edit_ids = set() if edits else {row["id"] for row in parent["mechanisms"]}
+    for row in rows:
+        if not isinstance(row, dict) or not all(isinstance(row.get(k), str) and row[k].strip() for k in fields):
+            raise ValueError(f"Each entry needs nonempty {fields}")
+        if edits:
+            path = row.get("path")
+            if not isinstance(path, list) or any(type(i) is not int or i < 0 for i in path):
+                raise ValueError("An edit path must be a list of child indices")
+            if prompt == PROMPT_INTERVENTION and ("pn_rank" in row or "ps_rank" in row):
+                raise ValueError("Omit rankings for the no-commit ablation")
+        else:
+            refs = row.get("evidence_refs")
+            if not isinstance(refs, list) or not all(isinstance(r, str) and r in edit_ids for r in refs):
+                raise ValueError("evidence_refs must contain only current edit IDs")
+    if prompt == PROMPT_REASONING:
+        for key in ("pn_rank", "ps_rank"):
+            ranks = [row.get(key) for row in rows]
+            if not all(type(r) is int for r in ranks) or sorted(ranks) != list(range(1, len(rows) + 1)):
+                raise ValueError(f"{key} must rank the edits from 1 (lowest) to {len(rows)}")
+    return response
+
+
 class AlphaCFTrainer:
     def __init__(self, pool, args, log_dir):
         self.pool, self.args, self.log_dir = pool, args, log_dir
@@ -49,21 +81,15 @@ class AlphaCFTrainer:
         self.next_factor_id = 0
         self.client = self.model = None
         if args.rounds:
-            self.client = OpenAI(api_key=os.environ["OPENAI_API_KEY"], base_url=os.environ["OPENAI_BASE_URL"],
-                                 timeout=args.llm_timeout, max_retries=0,
-                                 http_client=httpx.Client(timeout=args.llm_timeout))
+            self.client = OpenAI(base_url=os.environ["OPENAI_BASE_URL"], timeout=args.llm_timeout, max_retries=0)
             self.model = os.environ["OPENAI_MODEL_NAME"]
+        self.limits = dict(nodes=args.max_nodes, depth=args.max_depth, lookback=args.max_backtrack)
         self.step = 0
         self.log_lock = Lock()
 
     def record(self, event, **values):
         with self.log_lock, (self.log_dir / f"round_{self.step}.jsonl").open("a", encoding="utf-8") as file:
             file.write(json.dumps(dict(event=event, **values), ensure_ascii=False, allow_nan=False) + "\n")
-
-    def prompt(self, task):
-        if task == "evolution":
-            return PROMPT_EVOLUTION
-        return PROMPT_INTERVENTION if self.args.no_prediction else PROMPT_REASONING
 
     def ask(self, prompt, context):
         reasoning = prompt in (PROMPT_REASONING, PROMPT_INTERVENTION)
@@ -79,7 +105,7 @@ class AlphaCFTrainer:
                 "Correct that error. Return only a valid JSON object matching the required schema, "
                 "without control characters or thinking text." if error else "")
             timeout = self.args.llm_timeout * min(attempt, 2)
-            max_tokens = getattr(self.args, "llm_max_tokens", 65536)
+            max_tokens = self.args.llm_max_tokens
             self.record("llm_request", attempt=attempt, **log_context, started_at=time.time(),
                         timeout_seconds=timeout, max_tokens=max_tokens, prompt_chars=len(PROMPT_HEAD) + len(user_prompt),
                         system_prompt=PROMPT_HEAD, user_prompt=user_prompt)
@@ -112,7 +138,7 @@ class AlphaCFTrainer:
                             error_detail=detail, retryable=retryable, elapsed_seconds=time.monotonic() - started)
                 print(f"  LLM request failed (attempt {attempt}/{attempts}, timeout={timeout}s): {label}: {detail}", flush=True)
                 if not retryable:
-                    raise
+                    raise RuntimeError(f"{label}: {detail}") from None
                 if attempt == attempts:
                     raise LLMUnavailable(f"{label} after {attempts} attempts") from exc
                 delay = min(self.args.llm_retry_wait * 2 ** (attempt - 1), 60)
@@ -134,41 +160,7 @@ class AlphaCFTrainer:
                 if finish_reason == "length":
                     raise ValueError(f"Model reached its output token limit ({max_tokens}) before completing JSON; "
                                      "increase --llm-max-tokens")
-                text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S).strip()
-                if not text:
-                    raise ValueError("Model response is empty after removing thinking content")
-                try:
-                    result = json.loads(text)
-                except json.JSONDecodeError as exc:
-                    block = re.search(r"```(?:json)?\s*(.*?)\s*```", text, re.S)
-                    if block is None:
-                        raise ValueError(f"Invalid JSON: {exc}") from exc
-                    result = json.loads(block[1])
-                if not isinstance(result, dict):
-                    raise ValueError("Model response must be a JSON object")
-                items = result.get("mechanisms" if reasoning else "offspring")
-                fields = ("replacement", "claim") if reasoning else ("expression", "description")
-                if not isinstance(items, list) or len(items) > 5 or not all(
-                        isinstance(item, dict) and all(isinstance(item.get(k), str) and item[k].strip()
-                                                      for k in fields) for item in items):
-                    raise ValueError(f"Expected up to five entries with nonempty {fields}")
-                if reasoning:
-                    for item in items:
-                        if not isinstance(item.get("path"), list) or any(type(i) is not int or i < 0 for i in item["path"]):
-                            raise ValueError("Each edit needs a valid AST path")
-                    if prompt == PROMPT_INTERVENTION and any("pn_rank" in r or "ps_rank" in r for r in items):
-                        raise ValueError("The no-commit variant takes edits without predicted ranks")
-                    if prompt == PROMPT_REASONING:
-                        for key in ("pn_rank", "ps_rank"):
-                            ranks = [item.get(key) for item in items]
-                            if not all(type(r) is int for r in ranks) or sorted(ranks) != list(range(1, len(items) + 1)):
-                                raise ValueError(f"{key} must rank the edits from 1 (lowest) to {len(items)}")
-                if not reasoning:
-                    ids = {row["id"] for row in context["parent"]["mechanisms"]}
-                    if not all(isinstance(child.get("evidence_refs"), list) and all(
-                            isinstance(ref, str) and ref in ids for ref in child["evidence_refs"]) for child in items):
-                        raise ValueError("evidence_refs must list current mechanism IDs, or [] for exploration")
-                return result
+                return parse_reply(text, prompt, context["parent"])
             except ValueError as exc:
                 error = str(exc)
                 self.record("invalid_llm_response", attempt=attempt, **log_context, error=error)
@@ -215,16 +207,11 @@ class AlphaCFTrainer:
     def select_parents(self):
         exprs = self.pool.exprs
         count = min(self.args.parents, len(exprs))
-        if getattr(self.args, "llm_only", False):
-            utility, contributions, low = None, [None] * len(exprs), []
-            selected_indices = random.sample(range(len(exprs)), count)
-        else:
-            utility = self.pool.utility()
-            contributions = [utility - self.pool.utility(exprs[:i] + exprs[i + 1:])
-                             for i in range(len(exprs))]
-            low_pool = sorted(range(len(exprs)), key=lambda i: contributions[i])[:(len(exprs) + 1) // 2]
-            low = random.sample(low_pool, count // 2)
-            selected_indices = low + random.sample([i for i in range(len(exprs)) if i not in low], count - len(low))
+        utility = self.pool.utility()
+        contributions = [utility - self.pool.utility(exprs[:i] + exprs[i + 1:]) for i in range(len(exprs))]
+        low_pool = sorted(range(len(exprs)), key=contributions.__getitem__)[:(len(exprs) + 1) // 2]
+        low = random.sample(low_pool, count // 2)
+        selected_indices = low + random.sample([i for i in range(len(exprs)) if i not in low], count - len(low))
         random.shuffle(selected_indices)
         selected = [exprs[i] for i in selected_indices]
         self.record("parent_selection", utility=utility, parents=[str(e) for e in selected],
@@ -237,14 +224,10 @@ class AlphaCFTrainer:
         return selected
 
     def reasoning_context(self, parent):
-        history = [] if self.args.no_memory else self.memory.get(self.chain_ids.get(str(parent)), [])
-        scores = {}
-        if not self.args.llm_only:
-            metrics = self.pool.evaluate(parent)
-            scores = dict(rank_ic=metrics["reward"], win_rate=metrics["wins"].double().mean().item())
-        return dict(parent=str(parent), scores=scores, history=history,
-                    nodes=[dict(path=p, expression=str(n)) for p, n in walk(parent)],
-                    limits=dict(nodes=self.args.max_nodes, depth=self.args.max_depth, lookback=self.args.max_backtrack))
+        metrics = self.pool.evaluate(parent)
+        return dict(parent=str(parent), history=self.memory[self.chain_ids[str(parent)]],
+                    scores=dict(rank_ic=metrics["reward"], win_rate=metrics["wins"].double().mean().item()),
+                    nodes=[dict(path=p, expression=str(n)) for p, n in walk(parent)], limits=self.limits)
 
     def reason_about(self, parent, reasoning):
         proposals = reasoning["mechanisms"]
@@ -257,10 +240,9 @@ class AlphaCFTrainer:
                     raise ValueError("Repeated counterfactual")
                 row = dict(id=f"m{i}", factor=str(parent), path=proposal["path"],
                            replacement=proposal["replacement"], counterfactual=str(changed), claim=proposal["claim"])
-                if not self.args.no_prediction:
+                if self.args.ablation != "no-commit":
                     row.update(pn_rank=proposal["pn_rank"], ps_rank=proposal["ps_rank"])
-                if not self.args.no_cf_evidence:
-                    row.update(self.pool.edit_outcome(parent, changed))
+                row.update(self.pool.edit_outcome(parent, changed))
                 seen.add(str(changed))
                 evidence.append(row)
                 self.record("mechanism", **row)
@@ -268,19 +250,37 @@ class AlphaCFTrainer:
                 self.record("invalid_mechanism", factor=str(parent), proposal=proposal, error=str(exc))
         self.record("faithfulness", factor=str(parent), proposed=len(proposals), evaluated=sum("pn" in row for row in evidence),
                     score=faithfulness(evidence) if len(evidence) == len(proposals) else None)
+        for row in evidence:
+            if self.args.ablation == "scalar-delta-only":
+                del row["pn"], row["ps"]
+            else:
+                del row["delta_win_rate"]
         return dict(expression=str(parent), mechanisms=evidence)
+
+    def shuffle_feedback(self, evidence):
+        # Rotate measured pairs across edits with the same defined denominators.
+        groups = defaultdict(list)
+        for _, parent in evidence:
+            for row in parent["mechanisms"]:
+                groups[row["pn"] is None, row["ps"] is None].append(row)
+        rng = random.Random(f"{self.args.seed}:{self.step}")
+        for rows in groups.values():
+            rng.shuffle(rows)
+            pairs = [(row["pn"], row["ps"]) for row in rows]
+            for i, row in enumerate(rows):
+                donor = (i + 1) % len(rows)
+                row["pn"], row["ps"] = pairs[donor] if len(rows) > 1 else (None, None)
+                self.record("feedback_shuffle", factor=row["factor"], edit=row["id"],
+                            source=[rows[donor]["factor"], rows[donor]["id"]] if len(rows) > 1 else None)
 
     def evolve(self, parent, previous_children):
         existing = [str(e) for e in self.pool.exprs] + previous_children
-        factor_memory = ([] if self.args.no_memory
-                         else self.memory[self.chain_ids[parent["expression"]]])
+        factor_memory = self.memory[self.chain_ids[parent["expression"]]]
         print(f"> Evolving {self.factor_ids[parent['expression']]}: "
               f"{len(parent['mechanisms'])} mechanisms, {len(factor_memory)} past evolutions, "
               f"expr={parent['expression']}", flush=True)
-        result = self.ask(self.prompt("evolution"), dict(parent=parent,
-            historical_memory=factor_memory,
-            existing_expressions=existing,
-            limits=dict(nodes=self.args.max_nodes, depth=self.args.max_depth, lookback=self.args.max_backtrack)))
+        result = self.ask(PROMPT_EVOLUTION, dict(parent=parent, historical_memory=factor_memory,
+                                                existing_expressions=existing, limits=self.limits))
         children, details, seen = [], {}, set(existing)
         for i, proposal in enumerate(result["offspring"], 1):
             text, description = proposal["expression"], proposal["description"].strip()
@@ -305,41 +305,29 @@ class AlphaCFTrainer:
     def save(self):
         payload = self.pool.to_dict()
         payload["split"] = "train"
-        payload["ablation"] = getattr(self.args, "ablation", "legacy")
+        payload["ablation"] = self.args.ablation
         payload["search_policy"] = "alphacream_v3"
-        payload["selection_policy"] = "uniform_eligible" if self.args.no_pool_selection else "scored_v3"
+        payload["selection_policy"] = "uniform_eligible" if self.args.ablation == "no-pool-selection" else "scored_v3"
         payload["factor_ids"] = [self.factor_ids[str(e)] for e in self.pool.exprs]
         payload["chain_ids"] = [self.chain_ids[str(e)] for e in self.pool.exprs]
         payload["visits"] = dict(self.visits)
         save_json(self.log_dir / f"pool_{self.step}.json", payload)
         save_json(self.log_dir / "memory.json", self.memory)
         save_json(self.log_dir / "lineage.json", self.lineage)
-        print(f"=== Logging at iteration {self.step} ===\n" + "-" * 45, flush=True)
-        for i, (expr, factor_id, values, weight) in enumerate(zip(
-                payload['exprs'], payload['factor_ids'], payload['metrics'], payload['weights']), 1):
-            print(f"> Alpha #{i} ({factor_id}): RankIC={values['reward']:+.6f}, "
-                  f"|R|={abs(values['reward']):.6f}, cost={values['cost']:.6f}, "
-                  f"nodes={complexity(self.pool.exprs[i - 1])}, weight={weight:+.6f}, expr={expr}", flush=True)
-        rewards = [abs(m['reward']) for m in payload['metrics']]
-        print(f">> Best single |RankIC|: {max(rewards):.6f}, mean |RankIC|: {sum(rewards) / len(rewards):.6f}\n"
-              f">> Pool: size={len(rewards)}, OLS_U={payload['utility']:+.6f}, "
-              f"memory={sum(map(len, self.memory.values()))}\n"
-              f">> Saved: {self.log_dir / f'pool_{self.step}.json'}\n" + "-" * 45, flush=True)
+        print(f"Round {self.step}: saved {len(self.pool.exprs)} factors, pool RankIC={payload['utility']:+.6f}", flush=True)
 
-    def train(self, seeds, on_round=None):
+    def train(self, seeds):
         self.initialize(seeds)
-        if on_round is not None:
-            on_round(0)
+        prompt = PROMPT_INTERVENTION if self.args.ablation == "no-commit" else PROMPT_REASONING
         for step in range(1, self.args.rounds + 1):
             self.step = step
             started = time.monotonic()
             parents = self.select_parents()
-            utility = None if getattr(self.args, "llm_only", False) else self.pool.utility()
-            print(f"=== Iteration {step}/{self.args.rounds}: {len(parents)} parents, OLS_U={metric(utility)} ===", flush=True)
+            print(f"=== Iteration {step}/{self.args.rounds}: {len(parents)} parents ===", flush=True)
             evidence = []
             contexts = [self.reasoning_context(parent) for parent in parents]
             with ThreadPoolExecutor(max_workers=self.args.reasoning_workers) as executor:
-                requests = [executor.submit(self.ask, self.prompt("reasoning"), context) for context in contexts]
+                requests = [executor.submit(self.ask, prompt, context) for context in contexts]
                 for i, (parent, request) in enumerate(zip(parents, requests), 1):
                     print(f"[Counterfactual reasoning {i}/{len(parents)}]", flush=True)
                     try:
@@ -350,7 +338,8 @@ class AlphaCFTrainer:
                         continue
                     evidence.append((parent, self.reason_about(parent, reasoning)))
                     self.pool.keep(self.pool.exprs)
-            evidence = feedback_view(evidence, self.args.feedback_mode, self.args.feedback_seed, step, self.record)
+            if self.args.ablation == "shuffled-feedback":
+                self.shuffle_feedback(evidence)
             previous_children, added = [], []
             for i, (parent_expr, parent) in enumerate(evidence, 1):
                 print(f"[Evolution {i}/{len(evidence)}]", flush=True)
@@ -381,15 +370,13 @@ class AlphaCFTrainer:
                     added.append(decision["child"])
                 self.lineage.append(decision)
                 # Selection scores are never returned to the LLM; memory keeps only the outcome.
-                if not self.args.no_memory:
+                if self.args.ablation != "no-memory":
                     self.memory[chain_id].append(dict(parent=parent, round=step,
                         outcome=decision["outcome"], retained=decision["child"] or decision["parent"]))
                 self.record("replacement", **decision)
                 self.pool.keep(self.pool.exprs)
             self.record("update", offspring=len(previous_children), added=added, utility=self.pool.utility())
             self.save()
-            if on_round is not None:
-                on_round(step)
             print(f"  {len(previous_children)} offspring, {len(added)} parents replaced, "
                   f"{time.monotonic() - started:.1f}s", flush=True)
         return self.pool.exprs
