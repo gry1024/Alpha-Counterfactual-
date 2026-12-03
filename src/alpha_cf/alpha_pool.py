@@ -1,6 +1,5 @@
 """Training signals, paired edit outcomes and the four-term utility critic."""
 from copy import copy
-from functools import lru_cache
 from math import tanh
 from scipy.special import expit
 import random
@@ -64,6 +63,7 @@ class AlphaCFPool:
     def __init__(self, data, target, args):
         self.data, self.target, self.args = data, target, args
         self.exprs, self.cache, self.correlations = [], {}, {}
+        self.pool_rank_ics = {}
         self.label_days = spearman(target, target).isfinite()
         if not self.label_days.any():
             raise ValueError("Train labels have no usable cross-sectional variation")
@@ -115,11 +115,10 @@ class AlphaCFPool:
         return weights, spearman(combined, self.target).nanmean().item()
 
     def utility(self, exprs=None):
-        return self._rank_ic(tuple(self.exprs if exprs is None else exprs))
-
-    @lru_cache(maxsize=512)
-    def _rank_ic(self, members):
-        return self.fit(members)[1]
+        members = tuple(self.exprs if exprs is None else exprs)
+        if members not in self.pool_rank_ics:
+            self.pool_rank_ics[members] = self.fit(members)[1]
+        return self.pool_rank_ics[members]
 
     def initialize(self, candidates):
         if len(candidates) != self.args.pool_capacity or len({str(e) for e in candidates}) != len(candidates):
