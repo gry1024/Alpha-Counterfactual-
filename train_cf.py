@@ -1,4 +1,4 @@
-"""AlphaCREAM: Counterfactual Reasoning and Evidence-Guided Evolution for Alpha Mining.
+"""AlphaCREAM: Structural Counterfactual Reasoning for Evolutionary Alpha Mining.
 
 Run from the repository root.
 """
@@ -183,48 +183,59 @@ def main():
     mode.add_argument("--candidates", action="append", nargs=2, metavar=("METHOD", "PATH"),
                       help="Evaluate all proposals from a run directory or a text file (paper §4.4)")
     parser.add_argument("--output", default="factor_metrics.csv", help="Candidate metrics CSV")
-    switches = {
-        "scalar-delta-only": "Show only the change in training win rate for each edit",
-        "no-commit": "Propose edits without predicting PN and PS ranks",
-        "shuffled-feedback": "Shuffle measured outcomes among edits in the same round",
-        "no-memory": "Use current evidence without saving lineage memory",
-        "no-pool-selection": "Draw uniformly from eligible slot candidates",
-    }
-    for name, description in switches.items():
-        flags = ["--" + name]
-        if name == "no-commit":
-            flags.append("--no-prediction")  # v2 spelling
-        parser.add_argument(*flags, action="store_true", help=description)
-    parser.add_argument("--ablation", choices=("full", *switches), help=argparse.SUPPRESS)
+    scalar = parser.add_mutually_exclusive_group()
+    scalar.add_argument("--factor-level-scalar-only", action="store_true", help="Revise from parent IC, RIC and ICIR")
+    scalar.add_argument("--mechanism-level-scalar", "--scalar-delta-only", action="store_true",
+                        help="Show the change in training IC and RIC for each edit")
+    parser.add_argument("--shuffled-feedback", action="store_true", help="Permute edit outcomes within each round")
+    parser.add_argument("--no-ast-tags", "--no-memory", action="store_true", help="Use only current-round evidence")
+    parser.add_argument("--no-utility-critic", "--no-pool-selection", action="store_true",
+                        help="Select randomly at eligible pool slots")
+    parser.add_argument("--critic-weights", nargs=4, type=float, default=[.25] * 4, metavar=("IC", "MC", "DIV", "TO"))
+    parser.add_argument("--sensitivity", nargs=2, metavar=("TERM", "WEIGHT"),
+                        help="Set one of ic, mc, div, to and rescale the other three proportionally (paper §4.5)")
     parser.add_argument("--reasoning-workers", "--diagnosis-workers", dest="reasoning_workers", type=int, default=5)
     for name, default in dict(seed=0, cuda=0, rounds=20, parents=10,
                               pool_capacity=50, horizon=20,
                               max_nodes=60, max_depth=10, max_backtrack=100, chunk_size=64,
                               llm_timeout=600, llm_attempts=5, llm_retry_wait=5, llm_max_tokens=65536, n_factors=20).items():
         parser.add_argument("--" + name.replace("_", "-"), type=int, default=default, dest=name)
-    for name, default in dict(alpha=1.0, beta=160.0, gamma=0.4, cost_weight=0.4, temperature=0.5, correlation_threshold=0.8).items():
+    for name, default in dict(tau_ic=0.05, tau_mc=0.001, parent_correlation=0.5, correlation_threshold=0.8, temperature=0.5).items():
         parser.add_argument("--" + name.replace("_", "-"), type=float, default=default, dest=name)
     args = parser.parse_args()
     source = args.test_only
     if source:
         saved = json.loads(Path(source).read_text())
         config = saved.get("args") or json.loads((Path(source).parent / "args.json").read_text())
-        config.setdefault("reasoning_workers", config.get("diagnosis_workers", args.reasoning_workers))
-        config.setdefault("no_commit", config.get("no_prediction", False))
-        config.update(cuda=args.cuda, test_only=args.test_only, qlib_path=args.qlib_path or config.get("qlib_path"))
-        args = argparse.Namespace(**{k: config.get(k, v) for k, v in vars(args).items()})
-    if args.ablation in switches:  # Older v3 commands and saved configurations used one name.
-        setattr(args, args.ablation.replace("-", "_"), True)
-    args.ablation = "+".join(name for name in switches if getattr(args, name.replace("-", "_"))) or "full"
-    weights = np.array([args.alpha, args.beta, args.gamma, args.cost_weight])
-    if not np.isfinite(weights).all() or (weights < 0).any() or (not args.no_pool_selection and not (weights > 0).any()):
-        parser.error("Score weights must be finite, nonnegative and not all zero")
+        for name in ("instrument", "seed", "horizon", "n_factors", "chunk_size"):
+            if name in config:
+                setattr(args, name, config[name])
+        args.qlib_path = args.qlib_path or config.get("qlib_path")
+    variants = ("factor_level_scalar_only", "mechanism_level_scalar", "shuffled_feedback", "no_ast_tags", "no_utility_critic")
+    args.ablation = "+".join(name.replace("_", "-") for name in variants if getattr(args, name)) or "full"
+    weights = np.asarray(args.critic_weights)
+    if not np.isfinite(weights).all() or (weights < 0).any() or weights.sum() <= 0:
+        parser.error("Critic weights must be finite, nonnegative and have a positive sum")
+    weights = weights / weights.sum()
+    if args.sensitivity:
+        term, level = args.sensitivity
+        try:
+            index = ("ic", "mc", "div", "to").index(term)
+            value = float(level)
+        except ValueError:
+            parser.error("Use --sensitivity {ic,mc,div,to} WEIGHT")
+        if not 0 <= value <= 1 or weights[index] == 1:
+            parser.error("Sensitivity requires a weight in [0, 1] and a nonzero remaining weight")
+        weights *= (1 - value) / (1 - weights[index])
+        weights[index] = value
+    args.critic_weights = weights.tolist()
     if args.rounds < 0 or min(args.parents,
             args.pool_capacity, args.horizon, args.chunk_size, args.n_factors, args.reasoning_workers, args.llm_timeout, args.llm_attempts, args.llm_retry_wait, args.llm_max_tokens) < 1:
         parser.error("Invalid counts")
-    if not 0 <= args.correlation_threshold <= 1:
-        parser.error("correlation-threshold must be between 0 and 1")
-    load_dotenv(Path(__file__).resolve().parent / ".env")
+    if not (0 <= args.parent_correlation <= 1 and 0 <= args.correlation_threshold <= 1
+            and args.tau_ic > 0 and args.tau_mc > 0):
+        parser.error("Correlation cutoffs must be in [0, 1] and temperatures must be positive")
+    load_dotenv(Path(__file__).resolve().parent / ".env", override=True)
     args.device = f"cuda:{args.cuda}" if args.cuda >= 0 and torch.cuda.is_available() else "cpu"
     env_key = "QLIB_PATH_SP500" if args.instrument == "sp500" else "QLIB_PATH_CN"
     default = "data/qlib_data/us_data_qlib_latest" if args.instrument == "sp500" else "data/qlib_data/cn_data_rolling"

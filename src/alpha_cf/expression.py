@@ -36,27 +36,15 @@ def at(expr, path):
 
 def replace(expr, path, replacement):
     if not path:
-        return deepcopy(replacement)
+        return replacement
     result = deepcopy(expr)
     parent = at(result, path[:-1])
-    at(parent, path[-1:])
-    setattr(parent, children(parent)[path[-1]], deepcopy(replacement))
+    setattr(parent, children(parent)[path[-1]], replacement)
     return result
 
 
-def body_nodes(expr):
-    # A single outer sign flip does not increase the factor body complexity.
-    body = expr._rhs if (isinstance(expr, E.Sub) and isinstance(expr._lhs, E.Constant)
-                        and expr._lhs._value == 0.0) else expr
-    return list(walk(body))
-
-
-def complexity(expr):
-    return len(body_nodes(expr))
-
-
 def validate(expr, args):
-    nodes = body_nodes(expr)
+    nodes = list(walk(expr))
     if not expr.is_featured or len(nodes) > args.max_nodes or max(len(p) for p, _ in nodes) >= args.max_depth:
         raise ValueError("Expression has no feature or exceeds size/depth limits")
 
@@ -97,15 +85,48 @@ def ablate(expr, mechanism, args):
     node = at(expr, path)
     baseline = parse(mechanism["replacement"], args, featured=False)
     inputs = [str(getattr(node, k)) for k in children(node)]
-    other_inputs = [str(getattr(baseline, k)) for k in children(baseline)]
-    feature_edit = isinstance(node, E.Feature) and isinstance(baseline, E.Feature)
-    window_edit = type(node) is type(baseline) and hasattr(node, "_delta_time")
-    operator_edit = (type(node) is not type(baseline) and inputs and
-                     getattr(node, "_delta_time", None) == getattr(baseline, "_delta_time", None))
-    if not (str(baseline) in inputs or feature_edit or
-            (inputs == other_inputs and (window_edit or operator_edit))):
-        raise ValueError("Remove one operator or change one feature, window or operator")
-    result = validate(replace(expr, path, baseline), args)
-    if str(result) == str(expr):
-        raise ValueError("Unchanged intervention")
-    return result
+    new_inputs = [str(getattr(baseline, k)) for k in children(baseline)]
+    same_window = getattr(node, "_delta_time", None) == getattr(baseline, "_delta_time", None)
+    kind = mechanism["kind"]
+    allowed = {
+        "feature": isinstance(node, E.Feature) and isinstance(baseline, E.Feature),
+        "window": type(node) is type(baseline) and inputs == new_inputs and not same_window,
+        "operator": (isinstance(node, E.Operator) and isinstance(baseline, node.category_type())
+                     and type(node) is not type(baseline) and inputs == new_inputs and same_window),
+        "structure": (isinstance(node, E.BinaryOperator) and isinstance(baseline, E.BinaryOperator)
+                      and sorted(inputs) == sorted(new_inputs)),
+        "subtree": (str(baseline) in inputs or str(node) in new_inputs
+                    or (bool(path) and bool(inputs) and baseline.is_featured)),
+    }
+    if not allowed.get(kind) or str(node) == str(baseline):
+        raise ValueError(f"Invalid {kind} edit at {path}")
+    return validate(replace(expr, path, baseline), args)
+
+
+def inherit_tags(parent, child, origin):
+    """Carry tags on unchanged subtrees, including branches moved by a prune or wrap."""
+    sources = {}
+    for path, node in walk(parent):
+        sources.setdefault(str(node), {})[path] = node
+
+    targets = dict(walk(child))
+    used = set()
+
+    def visit(path, node):
+        matches = sources.get(str(node), {})
+        source = matches.get(path)
+        if source is None and len(matches) == 1:
+            old_path, moved = next(iter(matches.items()))
+            if str(targets.get(old_path)) != str(moved):
+                source = moved
+        if source is not None and source not in used:
+            for (_, old), (_, new) in zip(walk(source), walk(node)):
+                new.causal_tag = (deepcopy(getattr(old, "causal_tag", {"role": "pending"}))
+                                  if old not in used else dict(role="pending", origin=origin))
+                used.add(old)
+        else:
+            node.causal_tag = dict(role="pending", origin=origin)
+            for i, name in enumerate(children(node)):
+                visit(path + (i,), getattr(node, name))
+
+    visit((), child)

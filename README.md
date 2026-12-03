@@ -13,23 +13,23 @@ This repository contains the official implementation of **AlphaCREAM**, a closed
 
 [](#-overview)
 
-The search starts from 50 seed formulas. In each training round:
+AlphaCREAM starts from 50 seed formulas and runs 20 rounds. Each round selects ten parents by training-only leave-one-out pool RankIC.
 
-1. For each selected parent the model proposes up to five local edits and ranks them by expected necessity and sufficiency. An edit removes one operator or changes one feature, window, or operator.
-2. The parent and its edited variants run on the same trading days. Each formula is oriented by its own mean training RankIC. PN measures the share of parent wins lost after the edit, and PS the share of parent losses recovered. Faithfulness is the mean Spearman agreement between the two predicted and observed rankings. An empty conditioning set or undefined rank correlation is recorded as null.
-3. The model sees the tested edits and the history of the parent lineage and proposes up to five offspring. Equivalent signals reduce to the smallest formula. Slot selection uses standalone absolute IC, marginal pool RankIC, diversity, and signal stability. Its scores stay in the audit log.
+1. The Actor proposes up to five local AST edits per parent (feature, operator, window, structure or subtree). On the same trading days, PN counts the fraction of parent wins lost and PS the fraction of parent losses recovered. Each formula uses the sign of its own mean training RankIC.
+2. The Actor assigns each tested edit a structural role and proposes up to five refinement or complementary offspring. Unchanged subtrees inherit their node tags. A changed subtree starts pending verification. Each pool snapshot saves the tags and the corresponding edit history.
+3. The Critic combines standalone IC, marginal OLS pool RankIC, diversity and lag-one stability. Refinements and highly correlated offspring compete against their parent. Low-correlation complementary offspring compete against the member with the lowest leave-one-out four-term utility. Admission scores stay inside the Critic.
 
-Run the full model with `python train_cf.py`. For the five CSI300 ablations in §4.3, run each command separately.
+Run the full method with `python train_cf.py`. Each CSI300 ablation in §4.3 has its own flag.
 
 ```bash
-python train_cf.py --scalar-delta-only
-python train_cf.py --no-commit          # also accepts the v2 spelling --no-prediction
+python train_cf.py --factor-level-scalar-only
+python train_cf.py --mechanism-level-scalar
 python train_cf.py --shuffled-feedback
-python train_cf.py --no-memory
-python train_cf.py --no-pool-selection
+python train_cf.py --no-ast-tags
+python train_cf.py --no-utility-critic
 ```
 
-The switches can also be combined. For example, `python train_cf.py --no-commit --no-memory` disables both advance rankings and lineage memory. The original design notes in `idea.md` and `plans/` document the earlier main-branch method.
+The current implementation uses equal Critic weights, IC and marginal-gain temperatures of 0.05 and 0.001, a parent correlation cutoff of 0.5 and the paper's peer cap of 0.8. Use `--critic-weights IC MC DIV TO` to change the weighting. For §4.5, `--sensitivity mc 0.4` sets the marginal-gain weight to 0.4 and rescales the other three proportionally. Run once per term and weight (0, 0.1, 0.25, 0.4, 0.6) and compare final Test IC and Sharpe.
 
 👉 Quick Start
 --------------
@@ -98,7 +98,7 @@ python run_adaptive_combination.py \
     --use_weights True
 ```
 
-For the candidate distribution in §4.4, provide the AlphaCREAM run directory and the complete, executable proposals from each baseline (one formula per line, including rejected proposals). The script writes one row per method and distinct factor and reports the share above both pooled baseline validation cutoffs. For §4.5 use the Test IC for each saved round in `res.txt`.
+For the candidate distribution in §4.4, provide the AlphaCREAM run directory and the complete, executable proposals from each baseline (one formula per line, including rejected proposals). The script writes one row per method and distinct factor and reports the share above both pooled baseline validation cutoffs.
 
 ```bash
 python train_cf.py --cuda -1 \

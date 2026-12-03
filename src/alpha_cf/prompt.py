@@ -30,47 +30,35 @@ Nested windows consume cumulative history; respect the supplied expression limit
 Example: Div(Sub($close,$open),Add(Sub($high,$low),0.000001)).
 """
 
-EDIT_TASK = """
-Identify up to five local edits to the parent formula. For each edit, copy its AST path,
-specify the replacement subtree, and state what its effect would tell us about the parent.
-Remove an operator by keeping one input, or change exactly one feature, window or operator
-without changing its other arguments. Test every edit against the original parent.
-A win is a day with positive cross-sectional RankIC after orienting the formula by its
-own mean training RankIC. PN is the fraction of parent wins lost after the edit.
-PS is the fraction of parent losses recovered. Null means the condition had no observations.
+PROMPT_REASONING = """
+Consult the node tags and propose up to five untested local edits to the original parent.
+Copy a supplied path. For a feature swap, change one market input. For a window or
+operator change, keep all other arguments fixed. For a structure edit, change a binary
+combiner or its input order. For a subtree edit, prune to one input, wrap the target,
+or rewrite one proper subtree. Return JSON with a mechanisms list. Each item has path,
+kind (feature, operator, window, structure or subtree), replacement and a short claim.
 
 Parent: {parent}
-Training RankIC and win rate: {scores}
-Previous tests and outcomes in this lineage: {history}
-AST paths: {nodes}
+AST nodes and prior tags: {nodes}
 Expression limits: {limits}
-"""
-
-PROMPT_REASONING = EDIT_TASK + """
-Before seeing any results, rank the proposed edits separately by expected PN and PS.
-For each axis use the integers 1 through the number of edits once each; larger means
-a larger expected effect. Return JSON with a mechanisms list. Each item has path,
-replacement, claim, pn_rank and ps_rank. An empty list is allowed.
-"""
-
-PROMPT_INTERVENTION = EDIT_TASK + """
-Return JSON with a mechanisms list. Each item has path, replacement and claim.
-Give no predicted rankings. An empty list is allowed.
 """
 
 PROMPT_EVOLUTION = """
-Propose up to five offspring of the parent using the evidence below. When PN is high
-and PS low, preserve the tested component. When both are low, consider pruning it.
-Low PN and high PS favor the replacement; high values on both axes suggest the two
-structures work on different days. Use the observed values and your earlier claims
-to judge each edit. If only a win-rate change is supplied, use that aggregate evidence.
-Missing measurements give no evidence about the effect.
+Diagnose each measured edit and use the diagnoses to propose up to five offspring.
+PN measures the fraction of the parent's winning days lost; PS measures the fraction
+of its losing days recovered. High PN / low PS indicates a core to preserve; low / low
+suggests redundant structure to prune; low / high suggests a suboptimal component to
+replace; high / high suggests complementary regimes worth branching into. Null means
+the conditioning set is empty. If given only metric differences, reason from those
+differences. If given only parent metrics, propose revisions directly from them.
 
-Parent and tested edits: {parent}
-Previous tests and outcomes in this lineage: {historical_memory}
-Already proposed or in the pool: {existing_expressions}
+Return JSON with roles (an object mapping each current edit ID to core, redundant,
+suboptimal or complementary) and offspring (a list). For each offspring give expression,
+provenance (refinement or complementary), a short description and evidence_refs (current
+edit IDs, or [] for an exploratory proposal). When no edits are supplied, use empty roles.
+
+Parent: {parent}
+Prior node tags: {tags}
+Training evidence: {evidence}
 Expression limits: {limits}
-
-Return JSON with an offspring list. Each item has expression, description and
-evidence_refs (current edit IDs, or [] for an exploratory proposal).
 """

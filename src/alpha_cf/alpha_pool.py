@@ -1,10 +1,12 @@
-"""Signed RankIC, direct seed loading and per-parent replacement."""
+"""Training signals, paired edit outcomes and the four-term utility critic."""
 from copy import copy
+from functools import lru_cache
+from math import tanh
+from scipy.special import expit
 import random
 import numpy as np
 import torch
 from alphagen.utils.correlation import batch_pearsonr
-from .expression import complexity
 from alphagen.utils.pytorch_utils import normalize_by_day
 
 
@@ -61,7 +63,7 @@ def _ols_weights(signals, target):
 class AlphaCFPool:
     def __init__(self, data, target, args):
         self.data, self.target, self.args = data, target, args
-        self.exprs, self.cache = [], {}
+        self.exprs, self.cache, self.correlations = [], {}, {}
         self.label_days = spearman(target, target).isfinite()
         if not self.label_days.any():
             raise ValueError("Train labels have no usable cross-sectional variation")
@@ -88,13 +90,15 @@ class AlphaCFPool:
             # A zero mean has no preferred orientation; retain the expression's sign.
             wins = daily > 0 if reward >= 0 else daily < 0
             exposures = zscore(value)
-            ic = batch_pearsonr(exposures.masked_fill(~value.isfinite(), torch.nan),
-                                self.target.double())[self.label_days].mean().item()
+            daily_ic = batch_pearsonr(exposures.masked_fill(~value.isfinite(), torch.nan),
+                                      self.target.double())[self.label_days]
+            ic, std = daily_ic.mean().item(), daily_ic.std().item()
+            icir = ic / std if std > 1e-6 else ic
             cost = (1 - spearman(signal[1:], signal[:-1]).nanmean().item()) / 2
             if not np.isfinite([reward, ic, cost]).all():
                 raise ValueError("Factor has no usable cross-sectional variation")
             self.cache[key] = dict(signal=signal, combination_signal=exposures,
-                                   reward=reward, ic=ic, cost=cost, wins=wins)
+                                   reward=reward, ic=ic, icir=icir, cost=cost, wins=wins)
         return self.cache[key]
 
     def signal(self, expr):
@@ -111,7 +115,11 @@ class AlphaCFPool:
         return weights, spearman(combined, self.target).nanmean().item()
 
     def utility(self, exprs=None):
-        return self.fit(self.exprs if exprs is None else exprs)[1]
+        return self._rank_ic(tuple(self.exprs if exprs is None else exprs))
+
+    @lru_cache(maxsize=512)
+    def _rank_ic(self, members):
+        return self.fit(members)[1]
 
     def initialize(self, candidates):
         if len(candidates) != self.args.pool_capacity or len({str(e) for e in candidates}) != len(candidates):
@@ -121,71 +129,90 @@ class AlphaCFPool:
         self.exprs = list(candidates)
         self.keep(self.exprs)
 
-    def correlation(self, left, right, absolute=False):
-        daily = spearman(self.evaluate(left)["signal"], self.evaluate(right)["signal"])
-        return (daily.abs() if absolute else daily).nanmean().item()
-
-    def rank_equivalent(self, left, right):
-        x, y = (self.evaluate(expr)["signal"] for expr in (left, right))
-        return torch.equal(x.isfinite(), y.isfinite()) and (
-            torch.allclose(x, y, rtol=0, atol=1e-6, equal_nan=True)
-            or torch.allclose(x, -y, rtol=0, atol=1e-6, equal_nan=True))
-
-    def equivalent(self, left, right):
-        # Equal rankings alone do not imply interchangeable z-score regressors.
-        x, y = self.signal(left), self.signal(right)
-        return self.rank_equivalent(left, right) and (
-            torch.allclose(x, y, rtol=0, atol=1e-6)
-            or torch.allclose(x, -y, rtol=0, atol=1e-6))
+    def correlation(self, left, right):
+        key = frozenset((left, right))
+        if key not in self.correlations:
+            daily = spearman(self.evaluate(left)["signal"], self.evaluate(right)["signal"])
+            corr = daily.abs().nanmean().item()
+            self.correlations[key] = corr if np.isfinite(corr) else 1.0
+        return self.correlations[key]
 
     def edit_outcome(self, parent, edited):
-        """Paired daily wins on the same training dates, oriented once per formula."""
-        before = self.evaluate(parent)["wins"]
-        after = self.evaluate(edited)["wins"]
-        return dict(pn=(~after[before]).double().mean().item() if before.any() else None,
-                    ps=after[~before].double().mean().item() if (~before).any() else None,
-                    delta_win_rate=(after.double() - before.double()).mean().item())
+        before, after = (self.evaluate(expr) for expr in (parent, edited))
+        if self.args.mechanism_level_scalar:
+            return dict(delta_ic=after["ic"] - before["ic"], delta_ric=after["reward"] - before["reward"])
+        wins, changed = before["wins"], after["wins"]
+        return dict(pn=(~changed[wins]).double().mean().item() if wins.any() else None,
+                    ps=changed[~wins].double().mean().item() if (~wins).any() else None)
 
-    def replace_parent(self, parent, offspring):
-        index = next(i for i, expr in enumerate(self.exprs) if str(expr) == str(parent))
-        peers = self.exprs[:index] + self.exprs[index + 1:]
-        existing = {str(expr) for expr in self.exprs}
-        children = {str(expr): expr for expr in offspring if str(expr) not in existing}
-        members = [parent, *children.values()]
-        random_admission = self.args.no_pool_selection
-        base_utility = None if random_admission else self.utility()
-        rows = []
-        for i, expr in enumerate(members):
-            metrics = self.evaluate(expr)
-            correlations = [self.correlation(expr, peer, absolute=True) for peer in peers]
-            max_corr = max((c if np.isfinite(c) else 1.0 for c in correlations), default=0.0)
-            # A simpler equivalent may take the parent's place even if its slot
-            # already exceeds the peer cap. The cap applies to new signals.
-            eligible = i == 0 or max_corr <= self.args.correlation_threshold or self.equivalent(expr, parent)
-            row = dict(expression=str(expr), complexity=complexity(expr),
-                       max_correlation=max_corr, eligible=eligible, score=None)
-            if eligible and not random_admission:
-                credit = self.utility(peers + [expr]) - base_utility if i else 0.0
-                row.update(pool_credit=credit, ic=metrics["ic"], cost=metrics["cost"])
-                row["score"] = (self.args.alpha * abs(metrics["ic"]) + self.args.beta * credit +
-                                self.args.gamma * (1 - max_corr) + self.args.cost_weight * (1 - metrics["cost"]))
-                if not np.isfinite(row["score"]):
-                    raise ValueError("Nonfinite pool selection score")
-            rows.append(row)
+    def peers(self, target):
+        return [expr for expr in self.exprs if expr is not target]
 
-        representatives = []
-        for i in sorted(range(len(members)), key=lambda j: rows[j]["complexity"]):
-            if rows[i]["eligible"] and not any(self.equivalent(members[i], members[j]) for j in representatives):
-                representatives.append(i)
-        for i, row in enumerate(rows):
-            row["representative"] = i in representatives
-        if random_admission:
-            best = random.choice(representatives)
+    def max_corr(self, expr, peers):
+        return max((self.correlation(expr, peer) for peer in peers), default=0.0)
+
+    def score(self, expr, gain, max_corr):
+        metrics = self.evaluate(expr)
+        terms = (tanh(abs(metrics["ic"]) / self.args.tau_ic), expit(gain / self.args.tau_mc),
+                 1 - max_corr, 1 - metrics["cost"])
+        return dict(score=float(np.dot(self.args.critic_weights, terms)), pool_credit=gain,
+                    terms=dict(zip(("ic", "mc", "div", "to"), terms)))
+
+    def weakest(self):
+        if self.args.no_utility_critic:
+            return random.choice(self.exprs)
+        full = self.utility()
+
+        def leave_one_out(expr):
+            peers = self.peers(expr)
+            return self.score(expr, full - self.utility(peers), self.max_corr(expr, peers))["score"]
+
+        return min(self.exprs, key=leave_one_out)
+
+    def compete(self, target, candidates):
+        peers = self.peers(target)
+        use_critic = not self.args.no_utility_critic
+        if use_critic:
+            base = self.utility(peers)
+            incumbent = self.score(target, self.utility() - base, self.max_corr(target, peers))["score"]
         else:
-            best = max(representatives, key=lambda i: (rows[i]["score"], -rows[i]["complexity"]))
-        self.exprs[index] = members[best]
-        return dict(parent=str(parent), parent_score=rows[0]["score"], child=str(members[best]) if best else None,
-                    outcome="replaced" if best else "retained", candidates=rows[1:])
+            incumbent = None
+        winner, best = target, incumbent
+        rows, eligible = [], [target]
+        for expr in candidates:
+            corr = self.max_corr(expr, peers)
+            row = dict(expression=str(expr), max_correlation=corr,
+                       eligible=corr <= self.args.correlation_threshold, score=None)
+            if row["eligible"]:
+                eligible.append(expr)
+                if use_critic:
+                    row.update(self.score(expr, self.utility(peers + [expr]) - base, corr))
+                    if row["score"] > best:
+                        winner, best = expr, row["score"]
+            rows.append(row)
+        if not use_critic:
+            winner = random.choice(eligible)
+        self.exprs[self.exprs.index(target)] = winner
+        return (winner if winner is not target else None), dict(target=str(target), target_score=incumbent, candidates=rows)
+
+    def update(self, families):
+        # Settle all local contests first so every selected parent can defend its slot.
+        local, global_candidates = [], []
+        for parent, children in families:
+            refinements = []
+            for child in children:
+                if child.provenance == "complementary" and self.correlation(child, parent) < self.args.parent_correlation:
+                    global_candidates.append((parent, child))
+                else:
+                    refinements.append(child)
+            if refinements:
+                local.append((parent, refinements))
+        for parent, candidates in local:
+            child, decision = self.compete(parent, candidates)
+            yield parent, child, dict(route="local", **decision)
+        for parent, candidate in global_candidates:
+            child, decision = self.compete(self.weakest(), [candidate])
+            yield parent, child, dict(route="global", **decision)
 
     def keep(self, exprs):
         keys = {str(e) for e in exprs}
