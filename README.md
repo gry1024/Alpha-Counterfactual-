@@ -1,4 +1,4 @@
-[在线阅读本分支源码](https://raw.githack.com/gry1024/Alpha-Counterfactual-/refs/heads/exp/cf-attr/reader.html) · [下载离线 HTML](https://github.com/gry1024/Alpha-Counterfactual-/raw/refs/heads/exp/cf-attr/reader.html)
+[打开本分支的源码读本](https://gry1024.github.io/Alpha-Counterfactual-/cf-attr.html) · [HTML 文件](./reader.html)
 
 # 反事实因子分解与模块重组进化（CF-MR）
 
