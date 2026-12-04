@@ -107,11 +107,14 @@ def train(args):
     pool = AlphaCFPool(data, target, args)
     trainer = AlphaCFTrainer(pool, args, log_dir)
     seeds = json.loads(Path(args.start_pool).read_text())["exprs"]
-    trainer.train(seeds)
+
+    def record_round(step):
+        release()
+        test(args, log_dir / f"pool_{step}.json")
+
+    trainer.train(seeds, on_round=record_round)
     del trainer, pool, data, target
     release()
-    for step in range(args.rounds + 1):
-        test(args, log_dir / f"pool_{step}.json")
 
 
 def candidates(source):

@@ -214,13 +214,15 @@ class AlphaCFTrainer:
         save_json(self.log_dir / "lineage.json", self.lineage)
         print(f"Round {self.step}: saved {len(members)} factors, pool RankIC={payload['utility']:+.6f}", flush=True)
 
-    def train(self, seeds):
+    def train(self, seeds, on_round=None):
         self.pool.initialize([parse(text, self.args) for text in seeds])
         for expr in self.pool.exprs:
             self.assign_id(expr)
             self.lineage.append(dict(round=0, outcome="seed", child=str(expr), child_id=expr.factor_id,
                                      parent=None, parent_id=None, chain_id=expr.chain_id))
         self.save()
+        if on_round is not None:
+            on_round(0)
         for self.step in range(1, self.args.rounds + 1):
             started = time.monotonic()
             print(f"=== Iteration {self.step}/{self.args.rounds} ===", flush=True)
@@ -248,5 +250,7 @@ class AlphaCFTrainer:
             self.record("update", offspring=sum(len(children) for _, children in families),
                         added=added, utility=self.pool.utility())
             self.save()
+            if on_round is not None:
+                on_round(self.step)
             print(f"  Critic admitted {len(added)} offspring in {time.monotonic() - started:.1f}s", flush=True)
         return self.pool.exprs
