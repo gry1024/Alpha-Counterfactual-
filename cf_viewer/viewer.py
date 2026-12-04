@@ -21,16 +21,25 @@ def dumps(value):
 
 
 class Experiment:
-    def __init__(self, path):
+    def __init__(self, path, stdout=None, evaluation_dir=None):
         self.path = Path(path).resolve()
         if not (self.path / 'args.json').is_file():
             raise ValueError('Select an experiment directory containing args.json')
+        self.stdout = Path(stdout).resolve() if stdout else None
+        self.evaluation_dir = Path(evaluation_dir).resolve() if evaluation_dir else None
         self.cache = {}
         self.lock = threading.RLock()
 
     def files(self):
-        return {p.name: p for p in self.path.iterdir()
-                if p.is_file() and p.suffix in ALLOWED}
+        files = {p.name: p for p in self.path.iterdir() if p.is_file() and p.suffix in ALLOWED}
+        if self.evaluation_dir:
+            for path in self.evaluation_dir.iterdir():
+                if path.name in {'res.txt', 'adaptive_combination.png', 'profit_curves.png'} or re.fullmatch(
+                        r'pool_\d+\.metrics\.json|(?:valid_)?ret_s(?:_dates)?\.npy', path.name):
+                    files[path.name] = path
+        if self.stdout and self.stdout.is_file():
+            files["stdout.log"] = self.stdout
+        return files
 
     def file(self, name):
         # Exact manifest lookup. Only stdout.log may point to its launch directory.
@@ -99,7 +108,8 @@ class Experiment:
                 offspring=counts.get('proposal', 0), admitted=len(update.get('added', [])) if update else 0,
                 errors=errors, skipped=counts.get('llm_parent_skipped', 0), metrics=r['metrics'],
                 utility=(r['pool'] or {}).get('utility'), evaluated=bool(r['metrics']),
-                complete=bool(r['pool'] and r['metrics'] and (n == 0 or update)),
+                pool_size=len((r['pool'] or {}).get('exprs', [])),
+                complete=bool(r['pool'] and (n == 0 or update)),
                 requests=counts.get('llm_request', 0), responses=counts.get('llm_response', 0)))
             warnings.extend(r['warnings'])
         args = self.json('args.json', {})
@@ -188,8 +198,10 @@ def serve(experiment, port):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('run', type=Path, help='Experiment log directory')
+    parser.add_argument('--stdout', type=Path, help='Include the launch stdout.log in this view')
+    parser.add_argument('--evaluation-dir', type=Path, help='Read metrics and plots for this run from a separate evaluation directory')
     parser.add_argument('--port', type=int, default=8765)
     parser.add_argument('--export', type=Path, help='Export a self-contained HTML snapshot and exit')
     args = parser.parse_args()
-    experiment = Experiment(args.run)
+    experiment = Experiment(args.run, args.stdout, args.evaluation_dir)
     export(experiment, args.export) if args.export else serve(experiment, args.port)

@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>CF Observatory · 因子演化实验室</title>
+    <title>AlphaCREAM · 运行日志</title>
     <style>
       /*STYLE*/
     </style>
@@ -12,19 +12,19 @@
     <div class="shell">
       <aside class="sidebar">
         <div class="brand">
-          <span class="brand-icon">⌁</span>
-          <div>CF OBSERVATORY<small>因子演化实验室</small></div>
+          <span class="brand-icon" aria-hidden="true">α</span>
+          <div>AlphaCREAM<small>运行日志</small></div>
         </div>
-        <div class="run-label">EXPERIMENT</div>
+        <div class="run-label">当前运行</div>
         <div id="run-name">正在读取实验…</div>
         <div id="run-status"></div>
         <nav id="global-nav">
-          <button data-view="overview">◈　实验总览</button
-          ><button data-view="lineage">⑂　因子谱系</button
-          ><button data-view="files">▤　文件与完整日志</button>
+          <button data-view="overview">实验总览</button
+          ><button data-view="lineage">因子谱系</button
+          ><button data-view="files">文件与完整日志</button>
         </nav>
         <div class="round-label">
-          EVOLUTION ROUNDS <span id="round-count"></span>
+          演化轮次 <span id="round-count"></span>
         </div>
         <nav id="round-nav" aria-label="演化轮次"></nav>
         <div class="side-footer">
@@ -34,8 +34,7 @@
       <main>
         <header class="topbar">
           <div>
-            <span class="eyebrow">COUNTERFACTUAL RESEARCH</span
-            ><span id="breadcrumb">实验总览</span>
+            <span id="breadcrumb">实验总览</span>
           </div>
           <div class="actions">
             <button id="refresh">↻ 刷新数据</button

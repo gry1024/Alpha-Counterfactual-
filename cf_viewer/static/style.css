@@ -1,17 +1,20 @@
 :root {
   color-scheme: light;
-  --bg: #f5f6f8;
+  --bg: #fcfcfc;
+  --sidebar: #f3f3f3;
+  --hover: #ebebeb;
+  --selected: #dbeaf7;
   --paper: #fff;
-  --ink: #18262b;
-  --sub: #64777e;
-  --line: #e0e7e9;
-  --accent: #087f75;
-  --tint: #e8f5f0;
+  --ink: #141414;
+  --sub: #565656;
+  --line: #dedede;
+  --accent: #005293;
+  --tint: #e5eff7;
   --bad: #b94b41;
   --warn: #a66b16;
-  --blue: #5275b8;
-  --code: #f3f6f7;
-  --shadow: 0 2px 6px #142c3510;
+  --blue: #005293;
+  --code: #f5f5f5;
+  --shadow: none;
 }
 * {
   box-sizing: border-box;
@@ -21,24 +24,26 @@ body {
   background: var(--bg);
   color: var(--ink);
   font:
-    14px/1.65 Inter,
-    "Segoe UI",
+    14px/1.65 "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC",
     "Microsoft YaHei",
     sans-serif;
 }
 body.dark {
   color-scheme: dark;
-  --bg: #122026;
-  --paper: #1a2c33;
-  --ink: #e2edef;
-  --sub: #a3b8bf;
-  --line: #34484f;
-  --accent: #70d5b6;
-  --tint: #22463f;
+  --bg: #1e1e1e;
+  --sidebar: #252525;
+  --hover: #333;
+  --selected: #2d4355;
+  --paper: #242424;
+  --ink: #ededed;
+  --sub: #bbbbbb;
+  --line: #414141;
+  --accent: #8bc4ef;
+  --tint: #243c50;
   --bad: #ff9990;
   --warn: #e4b26a;
   --blue: #9abaff;
-  --code: #12242a;
+  --code: #292929;
 }
 button,
 input,
@@ -105,7 +110,7 @@ small,
 .mono,
 code,
 pre {
-  font-family: "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+  font-family: Consolas, Menlo, Monaco, "Courier New", monospace;
 }
 .num {
   font-variant-numeric: tabular-nums;
@@ -119,8 +124,9 @@ pre {
   position: sticky;
   top: 0;
   height: 100vh;
-  background: #142a32;
-  color: #d9e9e9;
+  background: var(--sidebar);
+  border-right: 1px solid var(--line);
+  color: var(--ink);
   display: flex;
   flex-direction: column;
   padding: 25px 17px 12px;
@@ -136,7 +142,7 @@ pre {
 }
 .brand small {
   display: block;
-  color: #96afb4;
+  color: var(--sub);
   letter-spacing: 2px;
   font-size: 11px;
   font-weight: 400;
@@ -144,9 +150,9 @@ pre {
 .brand-icon {
   display: grid;
   place-items: center;
-  background: #71d6b5;
-  color: #123631;
-  border-radius: 10px;
+  background: var(--accent);
+  color: var(--paper);
+  border-radius: 5px;
   width: 37px;
   height: 39px;
   font-size: 33px;
@@ -155,7 +161,7 @@ pre {
 .round-label {
   font-size: 10px;
   letter-spacing: 1.8px;
-  color: #93aeb4;
+  color: var(--sub);
   margin: 29px 9px 8px;
 }
 .run-label {
@@ -169,7 +175,7 @@ pre {
 }
 #run-status {
   font-size: 11px;
-  color: #97cebd;
+  color: var(--accent);
   margin: 9px 9px 23px;
 }
 .sidebar nav button {
@@ -178,18 +184,18 @@ pre {
   width: 100%;
   border: 0;
   background: transparent;
-  color: #bcd0d4;
+  color: var(--ink);
   border-radius: 6px;
   font-size: 13px;
   margin-bottom: 4px;
   padding: 10px 12px;
 }
 .sidebar nav button.active {
-  background: #28464b;
-  color: #a5efd6;
+  background: var(--selected);
+  color: var(--accent);
 }
 .sidebar nav button:hover {
-  background: #203b44;
+  background: var(--hover);
 }
 .round-label {
   display: flex;
@@ -210,23 +216,23 @@ pre {
 }
 #round-nav small {
   font-size: 11px;
-  color: #98b8bc;
+  color: var(--sub);
 }
 #round-nav button.active small {
-  color: #a5efd6;
+  color: var(--accent);
 }
 .side-footer {
   padding: 16px 9px 0;
   font-size: 11px;
-  color: #91b0b6;
-  border-top: 1px solid #355059;
+  color: var(--sub);
+  border-top: 1px solid var(--line);
   margin-top: 12px;
 }
 .dot {
   display: inline-block;
   width: 6px;
   height: 6px;
-  background: #71d6b5;
+  background: var(--accent);
   border-radius: 50%;
   margin-right: 7px;
 }
@@ -234,7 +240,7 @@ pre {
   float: right;
 }
 .topbar {
-  height: 80px;
+  height: 54px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -291,6 +297,7 @@ pre {
   background: var(--tint);
   color: var(--accent);
 }
+.pill.neutral { background: var(--code); color: var(--sub); }
 .pill.bad {
   color: var(--bad);
   background: color-mix(in srgb, var(--bad) 10%, transparent);
@@ -308,7 +315,7 @@ pre {
 .stat {
   background: var(--paper);
   border: 1px solid var(--line);
-  border-radius: 10px;
+  border-radius: 5px;
   padding: 18px 21px;
 }
 .stat label {
@@ -329,7 +336,7 @@ pre {
 .panel {
   background: var(--paper);
   border: 1px solid var(--line);
-  border-radius: 11px;
+  border-radius: 5px;
   padding: 22px;
   margin-bottom: 19px;
   box-shadow: var(--shadow);
@@ -806,6 +813,15 @@ img.artifact {
   padding: 32px;
   color: var(--bad);
 }
+.workflow {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px;
+}
+.workflow button { text-align: left; padding: 10px 12px; }
+.workflow small { display: block; color: var(--sub); }
+.workflow b { color: var(--accent); }
+.chart h3 .big { font-family: Consolas, Menlo, monospace; }
 @media (min-width: 1600px) {
   .charts {
     gap: 30px;

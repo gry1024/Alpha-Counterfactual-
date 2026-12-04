@@ -42,7 +42,8 @@ const eventNames = {
   parent_selection: "选择父因子",
   llm_request: "LLM 请求",
   llm_response: "LLM 响应",
-  llm_error: "接口错误",
+  llm_error: "模型调用或响应校验异常",
+  actor_feedback: "Actor 反馈与节点角色",
   llm_retry: "等待重试",
   invalid_llm_response: "响应校验失败",
   understanding: "初始理解",
@@ -178,17 +179,68 @@ function parentEvents(expr) {
         proposals.includes(e.expression)),
   );
 }
+function routeLabel(route) {
+  return ({ local: "局部竞争", global: "全局竞争" })[route] || "—";
+}
+function v3Run() {
+  return "no_ast_tags" in meta.args;
+}
+// The Actor emits its parse result directly after each proposal. Critic decisions
+// use the parsed expression, which can differ from the spelling in the prompt.
+const proposalCache = new WeakMap();
+function scoredProposals() {
+  if (proposalCache.has(current)) return proposalCache.get(current);
+  const es = events();
+  const contests = new Map();
+  for (const d of es.filter((e) => e.event === "replacement")) {
+    for (const c of d.candidates || []) contests.set(JSON.stringify([d.parent, c.expression]), [d, c]);
+  }
+  const closed = es.some((e) => e.event === "update");
+  const rows = [];
+  es.forEach((p, i) => {
+    if (p.event !== "proposal") return;
+    const next = es[i + 1];
+    const candidate = next?.event === "candidate" ? next : null;
+    const error = next?.event === "invalid" ? next : null;
+    const duplicate = candidate && !("orientation" in candidate);
+    const [d, c] = candidate && !duplicate ? contests.get(JSON.stringify([p.parent, candidate.expression])) || [] : [];
+    const won = !!d?.child && d.child === c.expression;
+    const status = error ? "公式无效" : duplicate ? "重复提交" : won ? "入池 " + d.child_id :
+      c?.eligible === false ? "相关性超限" : c ? "竞争未胜出" : closed ? "无决策记录" : "等待决策";
+    rows.push({ p, candidate, error, d, c, status, won });
+  });
+  proposalCache.set(current, rows);
+  return rows;
+}
+function proposalTable(rows) {
+  return `<div class="table-wrap"><table><thead><tr><th>父因子</th><th>子代公式</th><th>竞争路径</th><th>去留</th><th class="num">候选评分</th><th class="num">目标评分</th></tr></thead><tbody>${rows.map(({p, candidate, d, c, status, won}) => `<tr class="click-row" data-proposal-parent="${esc(p.parent)}" data-line="${p.__line}"><td>${esc(p.parent_id)}</td><td>${formula(candidate?.expression || p.expression)}</td><td>${routeLabel(d?.route)}</td><td>${tag(status, won ? "" : "neutral")}</td><td class="num">${num(c?.score)}</td><td class="num">${num(d?.target_score)}</td></tr>`).join("")}</tbody></table></div>`;
+}
+function candidateDetail({p, candidate, error, d, c, status, won}, i) {
+  const refs = (p.evidence_refs || []).map((id) => `<button data-evidence="${esc(id)}">证据 ${esc(id)} ↗</button>`).join("");
+  const terms = [["ic", "IC"], ["mc", "边际贡献"], ["div", "多样性"], ["to", "换手"]];
+  return `<section class="evidence" id="proposal-${p.__line}"><h3>子代 ${i + 1} ${tag(status, won ? "" : "neutral")}</h3>
+    ${formula(candidate?.expression || p.expression)}<p class="prose">${esc(p.description)}</p>
+    <div class="flow"><span>${esc(p.provenance)}</span>${refs}</div>
+    ${error ? `<p class="note warn">${esc(error.error)}</p>` : ""}
+    ${d ? `<div class="subsection"><h3>${routeLabel(d.route)} · 竞争目标</h3>${formula(d.target)}
+      <p class="note">候选评分 ${num(c.score)} · 目标评分 ${num(d.target_score)} · 最大相关性 ${num(c.max_correlation)} · 准入上限 ${num(meta.args.correlation_threshold, 2)}</p>
+      ${c.terms ? `<div class="table-wrap"><table><thead><tr>${terms.map(([, label]) => `<th>${label} 分量</th>`).join("")}</tr></thead><tbody><tr>${terms.map(([k]) => `<td class="num">${num(c.terms[k])}</td>`).join("")}</tr></tbody></table></div>` : ""}</div>` : ""}
+    ${raw({proposal:p, candidate, invalid:error, decision:d}, "提案、解析结果与决策原文")}</section>`;
+}
 function parentInfo(expr) {
   const es = events();
   const selection = es.find((e) => e.event === "parent_selection");
   const member = selection?.members?.find((e) => e.expression === expr) || {};
-  const decision = es.find(
-    (e) => e.event === "replacement" && e.parent === expr,
-  );
+  const decisions = es.filter((e) => e.event === "replacement" && e.parent === expr);
+  const decision = decisions[0];
+  const wins = decisions.filter((e) => e.child).length;
+  const summary = v3Run() ? (decisions.length ? `${wins} / ${decisions.length} 次胜出` :
+    es.some((e) => e.event === "update") ? "无竞争记录" : "等待决策") :
+    decision?.child ? "已替换" : decision ? "已保留" : "待决策";
   const index = current.before?.exprs?.indexOf(expr);
   return {
     member,
-    decision,
+    decision, decisions, summary,
     id:
       decision?.parent_id ||
       (index >= 0 ? current.before?.factor_ids?.[index] : null) ||
@@ -202,11 +254,11 @@ function header() {
   $("#run-name").textContent = meta.name;
   $("#run-status").textContent =
     `${meta.args.instrument.toUpperCase()} · seed ${meta.args.seed} · ${meta.complete}/${meta.planned} 轮已完成`;
-  $("#round-count").textContent = meta.rounds.length;
+  $("#round-count").textContent = meta.rounds.filter((r) => r.number > 0).length + " / " + meta.planned;
   $("#round-nav").innerHTML = meta.rounds
     .map(
       (r) =>
-        `<button data-round="${r.number}" class="${state.view === "round" && state.round === r.number ? "active" : ""}"><span>${r.number === 0 ? "初始池" : `Round ${String(r.number).padStart(2, "0")}`}</span><small>${r.number === 0 ? "50 seeds" : r.complete ? `+${r.admitted} 入池` : "日志未完成"}${r.errors ? " · !" : ""}</small></button>`,
+        `<button data-round="${r.number}" class="${state.view === "round" && state.round === r.number ? "active" : ""}"><span>${r.number === 0 ? "初始池" : `Round ${String(r.number).padStart(2, "0")}`}</span><small>${r.number === 0 ? `${r.pool_size} 个种子` : r.complete ? `+${r.admitted} 入池` : "记录中"}</small></button>`,
     )
     .join("");
   $$("#global-nav button").forEach((b) =>
@@ -218,7 +270,7 @@ function header() {
       : { overview: "实验总览", lineage: "因子谱系", files: "文件与完整日志" }[
           state.view
         ];
-  $("#mode").textContent = snapshot ? "离线快照" : "本地";
+  $("#mode").textContent = snapshot ? "离线快照" : "实时读取";
   $("#footer").textContent =
     `${meta.path} · 数据读取时间 ${new Date(meta.generated_at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })}（北京时间）`;
   $("#refresh").disabled = !!snapshot;
@@ -229,12 +281,15 @@ function header() {
 function $$(s, root = document) {
   return [...root.querySelectorAll(s)];
 }
+const searchLabels = { utility: "训练池 RankIC", offspring: "子代提案", admitted: "入池次数" };
 function chart(key, rows = meta.rounds) {
+  const label = searchLabels[key] || labels[key];
+  const value = (r) => key in searchLabels ? r[key] : r.metrics?.[state.split]?.[key];
   const points = rows
-    .filter((r) => typeof r.metrics?.[state.split]?.[key] === "number")
-    .map((r) => ({ x: r.number, y: r.metrics[state.split][key] }));
+    .filter((r) => typeof value(r) === "number")
+    .map((r) => ({ x: r.number, y: value(r) }));
   if (!points.length)
-    return `<div class="chart"><h3>${labels[key]}</h3><div class="empty">无记录</div></div>`;
+    return `<div class="chart"><h3>${label}</h3><div class="empty">无记录</div></div>`;
   const w = 340,
     h = 145,
     p = { l: 44, r: 12, t: 12, b: 25 },
@@ -254,16 +309,16 @@ function chart(key, rows = meta.rounds) {
   const currentPoint =
     (state.view === "round" ? points.find((p) => p.x === state.round) : null) ||
     points.at(-1);
-  return `<div class="chart"><h3><span>${labels[key]}</span><span class="big num">${fmtMetric(key, currentPoint.y)}</span></h3><svg viewBox="0 0 ${w} ${h}" role="img" aria-label="${labels[key]} 逐轮变化">${[
+  return `<div class="chart"><h3><span>${label}</span><span class="big num">${key === "admitted" || key === "offspring" ? currentPoint.y : fmtMetric(key, currentPoint.y)}</span></h3><svg viewBox="0 0 ${w} ${h}" role="img" aria-label="${label} 逐轮变化">${[
     0, 0.5, 1,
   ]
     .map((t) => {
       let y = p.t + t * (h - p.t - p.b);
-      return `<line class="grid" x1="${p.l}" x2="${w - p.r}" y1="${y}" y2="${y}"/><text x="${p.l - 7}" y="${y + 3}" text-anchor="end">${num(max - t * (max - min), 3)}</text>`;
+      return `<line class="grid" x1="${p.l}" x2="${w - p.r}" y1="${y}" y2="${y}"/><text x="${p.l - 7}" y="${y + 3}" text-anchor="end">${num(max - t * (max - min), key === "admitted" || key === "offspring" ? 0 : 3)}</text>`;
     })
     .join(
       "",
-    )}<path class="series" d="${line}"/>${points.map((v) => `<circle data-round="${v.x}" class="mark ${v.x === currentPoint.x ? "current" : ""}" cx="${X(v.x)}" cy="${Y(v.y)}" r="${v.x === currentPoint.x ? 4.5 : 3}"><title>Round ${v.x} · ${labels[key]} ${num(v.y, 6)} · 点击查看</title></circle>`).join("")}${[...new Set([0, Math.floor(points.at(-1).x / 2), points.at(-1).x])].map((x) => `<text x="${X(x)}" y="${h - 5}" text-anchor="middle">R${x}</text>`).join("")}</svg></div>`;
+    )}<path class="series" d="${line}"/>${points.map((v) => `<circle data-round="${v.x}" class="mark ${v.x === currentPoint.x ? "current" : ""}" cx="${X(v.x)}" cy="${Y(v.y)}" r="${v.x === currentPoint.x ? 4.5 : 3}"><title>Round ${v.x} · ${label} ${num(v.y, 6)} · 点击查看</title></circle>`).join("")}${[...new Set([0, Math.floor(points.at(-1).x / 2), points.at(-1).x])].map((x) => `<text x="${X(x)}" y="${h - 5}" text-anchor="middle">R${x}</text>`).join("")}</svg></div>`;
 }
 function charts() {
   const keys = state.allMetrics
@@ -272,9 +327,23 @@ function charts() {
   return `<section class="panel"><div class="panel-head"><div><h2>指标轨迹</h2><p>点击曲线节点进入轮次；数值按原始 metrics 文件展示</p></div><div class="controls"><button data-split="Test" class="${state.split === "Test" ? "active" : ""}">Test</button><button data-split="Validation" class="${state.split === "Validation" ? "active" : ""}">Validation</button><button id="all-metrics">${state.allMetrics ? "收起" : "全部 11 项指标"}</button></div></div><div class="charts">${keys.map((k) => chart(k)).join("")}</div></section>`;
 }
 function overview() {
-  const last = meta.rounds.filter((r) => r.complete).at(-1);
-  const sums = (k) => meta.rounds.reduce((a, r) => a + (r[k] || 0), 0);
-  return `<div class="heading"><div><h1>一场实验，逐轮看清。</h1><p>${esc(meta.args.instrument.toUpperCase())} · ${esc(meta.name.split("_").slice(5).join("_"))} · 从反事实假设到因子入池</p></div>${tag(meta.complete === meta.planned ? `${meta.planned} 轮实验完成` : "日志尚未全部完成")}</div><div class="stats">${stat("已完成演化", `${meta.complete} / ${meta.planned}`, "包含逐轮因子池与回测记录")}${stat("子代提案", sums("offspring"), "含被拒绝、重复和无效的提案")}${stat("成功替换", sums("admitted"), "沿 50 条独立因子链演化")}${stat("LLM 请求", sums("requests"), `${sums("responses")} 次完整响应 · 含重试`)}</div>${charts()}${meta.warnings.length ? `<div class="note warn">${meta.warnings.length} 行日志无法解析，完整内容可在事件记录和文件中查看。</div>` : ""}<section class="panel"><div class="panel-head"><div><h2>演化时间线</h2><p>进入一轮，追溯它的父因子、证据和每个候选的去留</p></div><span class="legend"><i></i> ${state.split}</span></div><div class="table-wrap"><table><thead><tr><th>轮次</th><th>状态</th><th class="num">提案</th><th class="num">入池</th><th class="num">RankIC</th><th class="num">Sharpe</th><th class="num">Train U</th><th class="num">异常事件</th><th></th></tr></thead><tbody>${meta.rounds.map((r) => `<tr class="click-row" data-round="${r.number}"><td><strong>${r.number === 0 ? "初始化" : "Round " + String(r.number).padStart(2, "0")}</strong></td><td>${tag(r.number === 0 ? "种子池" : !r.complete ? "未完成" : !r.responses && r.skipped ? "接口失败 / 空轮" : r.admitted ? "有替换" : "保留池", !r.responses && r.skipped ? "bad" : "")}</td><td class="num">${r.offspring}</td><td class="num">${r.admitted}</td><td class="num">${num(r.metrics?.[state.split]?.ric)}</td><td class="num">${num(r.metrics?.[state.split]?.ret_sharpe)}</td><td class="num">${num(r.utility)}</td><td class="num ${r.errors ? "amber" : ""}">${r.errors}</td><td><button data-round="${r.number}" aria-label="打开第 ${r.number} 轮">查看 ↗</button></td></tr>`).join("")}</tbody></table></div></section>${panel(
+  const done = meta.rounds.filter((r) => r.complete);
+  const last = done.at(-1);
+  const rounds = done.filter((r) => r.number > 0);
+  const total = (key) => rounds.reduce((sum, r) => sum + (r[key] || 0), 0);
+  const evaluated = meta.rounds.filter((r) => r.evaluated).length;
+  const trainCharts = panel("搜索过程", `<div class="charts">${chart("utility", done)}${chart("offspring", rounds)}${chart("admitted", rounds)}</div>`, "横轴为搜索轮次。点击数据点可查看当轮日志。");
+  const stages = [
+    ["evidence", "父因子与干预", "选择来源、AST 路径与实测证据"],
+    ["candidates", "Actor 子代", "提案来源与引用的机制"],
+    ["changes", "Critic 决策", "逐个核对竞争目标与入池结果"],
+    ["pool", "因子池", "轮末权重与节点标签"],
+  ];
+  const workflow = last?.number ? panel(`第 ${last.number} 轮回放`, `<div class="workflow">${stages.map(([key, title, detail]) => `<button data-stage="${key}" data-round="${last.number}"><b>${title} ↗</b><small>${detail}</small></button>`).join("")}</div>`) : "";
+  const status = meta.complete < meta.planned ? "搜索进行中" : evaluated === meta.planned + 1 ? "回测完成" : "搜索完成 · 等待回测写入";
+  return `<div class="heading"><div><h1>实验总览</h1><p>${esc(meta.args.instrument.toUpperCase())} · ${esc(meta.args.ablation || "CF")} · seed ${esc(meta.args.seed)} · ${esc(meta.name.split("_").slice(5).join("_"))}</p></div>${tag(status)}</div>
+    <div class="stats">${stat("已完成轮次", `${meta.complete} / ${meta.planned}`, `初始池 ${meta.rounds[0]?.pool_size ?? "—"} 个因子`)}${stat("子代提案", total("offspring"), "已完成轮次的提交数，含重复及无效公式")}${stat("入池次数", total("admitted"), "已完成轮次中的子代替换次数")}${stat("训练池 RankIC", num(last?.utility, 5), `初始池 ${num(meta.rounds[0]?.utility, 5)}`)}</div>
+    ${workflow}${trainCharts}${evaluated ? charts() : panel("样本外回测", '<p class="muted">等待 Validation 和 Test 指标写入。</p>')}${meta.warnings.length ? `<div class="note warn">${meta.warnings.length} 行日志无法解析，完整内容可在事件记录和文件中查看。</div>` : ""}<section class="panel"><div class="panel-head"><div><h2>演化时间线</h2><p>进入一轮，追溯它的父因子、证据和每个候选的去留</p></div></div><div class="table-wrap"><table><thead><tr><th>轮次</th><th>状态</th><th class="num">提案</th><th class="num">入池</th><th class="num">${state.split} RankIC</th><th class="num">${state.split} Sharpe</th><th class="num">训练池 RankIC</th><th class="num">异常事件</th><th></th></tr></thead><tbody>${meta.rounds.map((r) => `<tr class="click-row" data-round="${r.number}"><td><strong>${r.number === 0 ? "初始化" : "Round " + String(r.number).padStart(2, "0")}</strong></td><td>${tag(r.number === 0 ? "种子池" : !r.complete ? "未完成" : !r.responses && r.skipped ? "接口失败 / 空轮" : r.admitted ? "有替换" : "保留池", !r.responses && r.skipped ? "bad" : "")}</td><td class="num">${r.offspring}</td><td class="num">${r.admitted}</td><td class="num">${num(r.metrics?.[state.split]?.ric)}</td><td class="num">${num(r.metrics?.[state.split]?.ret_sharpe)}</td><td class="num">${num(r.utility)}</td><td class="num ${r.errors ? "amber" : ""}">${r.errors}</td><td><button data-round="${r.number}" aria-label="打开第 ${r.number} 轮">查看 ↗</button></td></tr>`).join("")}</tbody></table></div></section>${panel(
     "运行配置",
     `<div class="schema">${Object.entries(meta.args)
       .map(
@@ -282,13 +351,13 @@ function overview() {
           `<dt>${esc(k)}</dt><dd class="mono">${esc(v === null ? "null" : v)}</dd>`,
       )
       .join("")}</div>`,
-  )}${last ? "" : ""}`;
+  )}`;
 }
 function roundView() {
   const s = meta.rounds.find((r) => r.number === state.round);
   const update = events().find((e) => e.event === "update");
   const previous = meta.rounds.find((r) => r.number === state.round - 1);
-  return `<div class="heading"><div><span class="eyebrow">ROUND REPLAY</span><h1>${state.round === 0 ? "初始因子池" : `Round ${String(state.round).padStart(2, "0")}`} <span class="pill">${s.complete ? "已完成" : "记录未完成"}</span></h1><p>${state.round === 0 ? "冻结种子池与初始回测基准" : `${s.parents} 个父因子 · ${s.offspring} 个子代提案 · ${s.admitted} 次替换 · ${s.requests} 次模型请求`}</p></div><div class="controls"><button data-round="${state.round - 1}" ${state.round === 0 ? "disabled" : ""}>← 上一轮</button><button data-round="${state.round + 1}" ${!meta.rounds.some((r) => r.number === state.round + 1) ? "disabled" : ""}>下一轮 →</button></div></div><div class="stats">${stat("Train 组合 U", num(s.utility), `相对上一轮 ${signed(s.utility != null && previous?.utility != null ? s.utility - previous.utility : null)}`)}${stat("Test RankIC", num(s.metrics?.Test?.ric), `初始池 ${num(meta.rounds[0]?.metrics?.Test?.ric)}`)}${stat("Test Sharpe", num(s.metrics?.Test?.ret_sharpe), `最大回撤 ${pct(s.metrics?.Test?.ret_mdd)}`)}${stat("异常 / 跳过", `${s.errors} / ${s.skipped}`, "包含无效机制、无效响应及接口异常")}</div><section class="panel"><div class="tabs">${[
+  return `<div class="heading"><div><h1>${state.round === 0 ? "初始因子池" : `Round ${String(state.round).padStart(2, "0")}`} <span class="pill">${s.complete ? "已完成" : "记录未完成"}</span></h1><p>${state.round === 0 ? "搜索起点 · 种子因子及组合权重" : `${s.parents} 个父因子 · ${s.offspring} 个子代提案 · ${s.admitted} 次替换 · ${s.requests} 次模型请求`}</p></div><div class="controls"><button data-round="${state.round - 1}" ${state.round === 0 ? "disabled" : ""}>← 上一轮</button><button data-round="${state.round + 1}" ${!meta.rounds.some((r) => r.number === state.round + 1) ? "disabled" : ""}>下一轮 →</button></div></div><div class="stats">${stat("训练池 RankIC", num(s.utility), `相对上一轮 ${signed(s.utility != null && previous?.utility != null ? s.utility - previous.utility : null)}`)}${stat("Test RankIC", num(s.metrics?.Test?.ric), `初始池 ${num(meta.rounds[0]?.metrics?.Test?.ric)}`)}${stat("Test Sharpe", num(s.metrics?.Test?.ret_sharpe), `最大回撤 ${pct(s.metrics?.Test?.ret_mdd)}`)}${stat("异常 / 跳过", `${s.errors} / ${s.skipped}`, "包含无效机制、无效响应及接口异常")}</div><section class="panel"><div class="tabs">${[
     ["parents", "父因子回放"],
     ["changes", "新因子与去留"],
     ["pool", "本轮完整池"],
@@ -317,8 +386,8 @@ function parentExplorer() {
   state.parent = Math.min(state.parent, parents.length - 1);
   return `<div class="explorer"><nav class="parents" aria-label="本轮父因子">${parents
     .map((expr, i) => {
-      const { id, decision, member } = parentInfo(expr);
-      return `<button data-parent="${i}" class="${state.parent === i ? "active" : ""}"><span class="row"><strong>${esc(id)}</strong>${tag(decision?.child ? "已替换" : decision ? "已保留" : "未完成", !decision ? "warn" : "")}</span><div class="expression">${esc(expr)}</div><span class="source">${member.source === "low_contribution" ? "低贡献组抽样" : member.source === "random" ? "随机抽样" : "来源未记录"}</span></button>`;
+      const { id, summary, member } = parentInfo(expr);
+      return `<button data-parent="${i}" class="${state.parent === i ? "active" : ""}"><span class="row"><strong>${esc(id)}</strong>${tag(summary)}</span><div class="expression">${esc(expr)}</div><span class="source">${member.source === "low_contribution" ? "低贡献组抽样" : member.source === "random" ? "随机抽样" : "来源未记录"}</span></button>`;
     })
     .join(
       "",
@@ -326,11 +395,12 @@ function parentExplorer() {
 }
 function parentDetail(expr) {
   const es = parentEvents(expr),
-    { id, decision, member, chain } = parentInfo(expr);
+    { id, decision, decisions, summary, member, chain } = parentInfo(expr);
+  const feedback = es.find((e) => e.event === "actor_feedback");
   const understanding = es.find((e) => e.event === "understanding");
   const updated = es.find((e) => e.event === "understanding_update");
-  return `<div class="panel-head"><h2>${esc(id)} <small class="muted">${esc(chain || "")} 因子链</small></h2>${chain ? `<button data-chain="${esc(chain)}">查看谱系 ↗</button>` : ""}</div>${formula(expr)}<div class="flow"><span>① 选择 · ${member.source === "low_contribution" ? "低贡献" : "随机/其他"}</span><span class="sep">→</span><span>② 干预 · ${es.filter((e) => e.event === "mechanism").length}</span><span class="sep">→</span><span>③ 提案 · ${es.filter((e) => e.event === "proposal").length}</span><span class="sep">→</span><span class="done">④ ${decision?.child ? "替换" : decision ? "保留" : "未完成"}</span></div><div class="note">删除贡献 ${signed(member.deletion_credit)} · ${esc(decision ? reasons[decision.reason] || decision.reason || (decision.child ? "替换父因子" : "保留父因子") : "尚无替换决策")} ${decision?.child_id ? `→ ${esc(decision.child_id)}` : ""}</div><div class="tabs">${[
-    ["evidence", "理解与反事实"],
+  return `<div class="panel-head"><h2>${esc(id)} <small class="muted">${esc(chain || "")} 因子链</small></h2>${chain ? `<button data-chain="${esc(chain)}">查看谱系 ↗</button>` : ""}</div>${formula(expr)}<div class="flow"><span>① 选择 · ${member.source === "low_contribution" ? "低贡献" : "随机/其他"}</span><span class="sep">→</span><span>② 干预 · ${es.filter((e) => e.event === "mechanism").length}</span><span class="sep">→</span><span>③ 提案 · ${es.filter((e) => e.event === "proposal").length}</span><span class="sep">→</span><span class="done">④ ${esc(summary)}</span></div><div class="note">删除贡献 ${signed(member.deletion_credit)}${v3Run() ? "" : " · " + esc(reasons[decision?.reason] || decision?.reason || summary)}</div><div class="tabs">${[
+    ["evidence", "干预与反馈"],
     ["candidates", "子代与评分"],
     ["llm", "LLM 全记录"],
     ["history", "此链历史"],
@@ -346,22 +416,27 @@ function parentDetail(expr) {
             .filter(
               (e) => e.event === "mechanism" || e.event === "invalid_mechanism",
             )
-            .map(mechanism)
+            .map((e) => mechanism(e, feedback))
             .join("") || '<div class="empty">没有机制实测记录</div>'
-        }</div>${updated ? `<section class="subsection"><h3>证据后的理解更新</h3><div class="note prose">${esc(updated.updated_understanding)}</div></section>` : ""}`
+        }</div>${feedback ? raw({evidence: feedback.evidence, roles: feedback.roles}, "Actor 收到的证据与角色判定") : ""}${updated ? `<section class="subsection"><h3>证据后的理解更新</h3><div class="note prose">${esc(updated.updated_understanding)}</div></section>` : ""}`
       : state.parentTab === "candidates"
         ? candidates(expr)
         : state.parentTab === "llm"
           ? llmView(es)
           : historyView(chain)
-  }${raw(member, "父代选择原始字段")}${decision ? raw(decision, "替换决策全部字段") : ""}`;
+  }${raw(member, "父代选择原始字段")}${decisions.length ? raw(decisions, "本父因子的全部竞争决策") : ""}`;
 }
-function mechanism(e) {
+function mechanism(e, feedback) {
   const p = e.proposal || e;
   const invalid = e.event === "invalid_mechanism";
-  if (!invalid && ("pn" in e || "pn_rank" in e)) {
-    const outcomes = [["pn", "PN · 原有胜日转负"], ["ps", "PS · 原有负日转胜"]];
-    return `<section class="evidence" id="mechanism-${esc(e.id)}"><h3>${tag(e.id)} AST 路径 ${esc(pretty(e.path))}</h3><p>${esc(e.claim)}</p>${formula(e.counterfactual)}<div class="evidence-grid">${outcomes.map(([key, label]) => `<div><span>${label}</span><strong class="num">${pct(e[key])}</strong><small>预测排名 ${num(e[key + "_rank"], 0)}</small></div>`).join("")}</div>${raw(e, "机制全部字段")}</section>`;
+  if (!invalid && (v3Run() || "pn" in e || "pn_rank" in e)) {
+    const outcomes = ("pn" in e || "pn_rank" in e)
+      ? [["pn", "PN · 原胜日转为非胜日"], ["ps", "PS · 原非胜日转胜"]]
+      : [["delta_ic", "Δ IC"], ["delta_ric", "Δ RankIC"]];
+    const role = feedback?.roles?.[e.id];
+    return `<section class="evidence" id="mechanism-${esc(e.id)}"><h3>${tag(e.id)} AST ${esc(pretty(e.path))} ${role ? tag("Actor · " + role) : ""}</h3>
+      <p class="prose">${esc(e.claim)}</p><p class="small muted">${esc(e.kind)} · 替换为 ${esc(e.replacement)}</p>${formula(e.counterfactual)}
+      <div class="evidence-grid">${outcomes.map(([key, label]) => `<div><span>${label}</span><strong class="num">${key.startsWith("delta") ? signed(e[key]) : pct(e[key])}</strong>${e[key + "_rank"] != null ? `<small>预测排名 ${esc(e[key + "_rank"])}</small>` : ""}</div>`).join("")}</div>${raw(e, "机制原始记录")}</section>`;
   }
   const fields = [
     ["delta_ic", "Δ |RankIC|", "delta_cf"],
@@ -371,6 +446,10 @@ function mechanism(e) {
   return `<section class="evidence" id="mechanism-${esc(e.id || "invalid-" + e.__line)}"><h3>${tag(e.id || "无效干预", invalid ? "bad" : "")}<span>AST 路径 ${esc(pretty(p.path))}</span><small class="muted">日志 #${e.__line}</small></h3><p class="prose">${esc(p.description)}</p>${p.claim || p.reason ? `<p class="note prose">${esc(p.claim || p.reason)}</p>` : ""}<div class="edit">${formula(e.expression || "原结构见 AST 路径")}<span class="arrow">→</span>${formula(p.replacement)}</div>${invalid ? `<div class="note warn">${esc(e.error)}</div>` : `<div class="evidence-grid">${fields.map(([k, label, old]) => `<div><span class="muted">${label}</span><strong class="num">${signed(e[k] ?? e[old])}</strong><span>预测 ${esc(p.prediction?.[k] || "未记录")} · ${e.prediction_error?.[k] === true ? '<span class="red">方向不符</span>' : e.prediction_error?.[k] === false ? '<span class="green">方向吻合</span>' : "未判定"}</span></div>`).join("")}</div><p class="small muted" style="margin-top:10px">覆盖变化 ${num(e.coverage_change, 6)} · 共同样本排名相关 ${num(e.common_rank_correlation, 6)}</p><details><summary>完整反事实公式</summary><div>${formula(e.counterfactual)}</div></details>`}${raw(e, "机制全部字段")}</section>`;
 }
 function candidates(expr) {
+  if (v3Run()) {
+    return scoredProposals().filter(({p}) => p.parent === expr).map(candidateDetail).join("")
+      || '<p class="empty">该父因子尚无子代提案。</p>';
+  }
   const es = parentEvents(expr),
     { decision } = parentInfo(expr);
   const proposals = es.filter((e) => e.event === "proposal");
@@ -433,7 +512,7 @@ function llmView(es) {
         );
         const final = text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
         const orphan = text.includes("<think>") && !text.includes("</think>");
-        return `<section class="evidence"><div class="call-head"><h3>${c.task === "reasoning" ? "反事实推理" : "子代生成"} · 第 ${c.attempt} 次尝试</h3>${tag(c.error ? "接口错误" : c.response ? "收到响应" : "等待 / 未记录响应", c.error ? "bad" : "")}</div><p class="small muted">${date(c.request?.started_at)} · ${num(c.response?.elapsed_seconds ?? c.error?.elapsed_seconds, 1)} 秒 · finish ${esc(c.response?.finish_reason || "—")} · 上限 ${c.request?.max_tokens ?? "—"}</p>${c.records
+        return `<section class="evidence"><div class="call-head"><h3>${c.task === "reasoning" ? "反事实推理" : "子代生成"} · 第 ${c.attempt} 次尝试</h3>${tag(c.error ? "调用或校验异常" : c.response ? "收到响应" : "等待 / 未记录响应", c.error ? "bad" : "")}</div><p class="small muted">${date(c.request?.started_at)} · ${num(c.response?.elapsed_seconds ?? c.error?.elapsed_seconds, 1)} 秒 · finish ${esc(c.response?.finish_reason || "—")} · tokens ${c.response?.usage?.total_tokens ?? "—"}</p>${c.records
           .filter(
             (e) =>
               e.event === "invalid_llm_response" ||
@@ -452,6 +531,10 @@ function llmView(es) {
   }`;
 }
 function changesView() {
+  if (v3Run()) {
+    const rows = scoredProposals();
+    return `<div class="panel-head"><div><h2>${rows.length} 个子代提案</h2><p>点击一行可查看该父因子的证据、竞争目标与评分分量。</p></div></div>${rows.length ? proposalTable(rows) : '<p class="empty">本轮尚无子代提案。</p>'}`;
+  }
   const es = events(),
     proposals = es.filter((e) => e.event === "proposal");
   return `<div class="panel-head"><div><h2>本轮 ${proposals.length} 个新提案</h2><p>点击提案回到对应父因子的证据与评分</p></div></div><div class="table-wrap"><table><thead><tr><th>父因子</th><th>子代公式</th><th>结果</th><th>依据</th><th class="num">评分</th></tr></thead><tbody>${proposals
@@ -481,11 +564,13 @@ function poolView() {
     )
     .map(({ expr, i }) => {
       const m = pool.metrics?.[i] || {};
-      return `<tr><td><button data-chain="${esc(pool.chain_ids?.[i] || pool.factor_ids?.[i] || "")}">${esc(pool.factor_ids?.[i] || i)}</button><div class="small muted">${esc(pool.chain_ids?.[i] || "")}</div></td><td style="min-width:250px">${formula(expr)}</td><td>${tag(state.round === 0 ? "种子" : before.has(pool.factor_ids?.[i]) ? "沿用" : "本轮新入池")}</td><td class="num">${num(m.reward ?? m.ic, 6)}</td><td class="num">${num(m.cost, 6)}</td><td class="num">${num(pool.weights?.[i], 6)}</td></tr>`;
+      return `<tr><td><button data-chain="${esc(pool.chain_ids?.[i] || pool.factor_ids?.[i] || "")}">${esc(pool.factor_ids?.[i] || i)}</button><div class="small muted">${esc(pool.chain_ids?.[i] || "")}</div></td><td style="min-width:250px">${formula(expr)}${pool.ast_tags?.[pool.factor_ids?.[i]] ? raw(pool.ast_tags[pool.factor_ids[i]], "查看 AST 节点与标签") : ""}</td><td>${tag(state.round === 0 ? "种子" : before.has(pool.factor_ids?.[i]) ? "沿用" : "本轮新入池")}</td><td class="num">${num(m.reward ?? m.ic, 6)}</td><td class="num">${num(m.cost, 6)}</td><td class="num">${num(pool.weights?.[i], 6)}</td></tr>`;
     })
     .join("")}</tbody></table></div>${raw(pool, "完整池快照（含所有字段）")}`;
 }
 function metricsView() {
+  if (!Object.keys(current.metrics || {}).length)
+    return '<p class="muted">等待本轮池快照的 Validation 和 Test 回测结果。</p>';
   const prev = meta.rounds.find((r) => r.number === state.round - 1);
   return `<div class="table-wrap"><table><thead><tr><th>指标</th><th class="num">Validation</th><th class="num">相对上一轮</th><th class="num">Test</th><th class="num">相对上一轮</th></tr></thead><tbody>${Object.entries(
     labels,
@@ -530,16 +615,16 @@ function historyView(chain) {
   const mem = (memory[chain] || []).filter(
     (e) => (e.round ?? e.decision?.round ?? Infinity) < state.round,
   );
-  return `<p class="small muted">仅显示本轮之前的历史；模型当次实际收到的历史以 User prompt 为准。</p>${chainTimeline(steps)}${raw(mem, "此前记忆全部字段")}`;
+  return `<p class="small muted">仅显示本轮之前的历史；模型当次实际收到的历史以 User prompt 为准。</p>${chainTimeline(steps)}${mem.length ? raw(mem, "此前记忆全部字段") : ""}`;
 }
 function chainTimeline(steps) {
-  return `<div class="chain">${steps.map((e) => `<section class="chain-item"><header><button data-goto-parent="${esc(e.parent || "")}" data-at-round="${e.round}">R${e.round} ↗</button><strong>${esc(e.child_id || e.parent_id || "")}</strong>${tag(e.outcome === "seed" ? "种子" : e.child ? "替换" : "保留")}</header>${formula(e.child || e.parent)}<p class="small muted">${esc(e.child_description || reasons[e.reason] || e.reason || "")}</p>${raw(e, "该次决策全部字段")}</section>`).join("")}</div>`;
+  return `<div class="chain">${steps.map((e) => `<section class="chain-item"><header><button data-goto-parent="${esc(e.parent || "")}" data-at-round="${e.round}">R${e.round} ↗</button><strong>${esc(e.child_id || e.parent_id || "")}</strong>${tag(e.outcome === "seed" ? "种子" : e.child ? "替换" : "保留")}</header>${formula(e.child || e.parent)}${e.route ? `<p class="small muted">${routeLabel(e.route)} · 竞争目标</p>${formula(e.target)}` : ""}<p class="small muted">${esc(e.child_description || reasons[e.reason] || e.reason || "")}</p>${raw(e, "该次决策全部字段")}</section>`).join("")}</div>`;
 }
 function lineageView() {
   const seeds = (lineage || []).filter((e) => e.outcome === "seed");
   if (!state.chain) state.chain = seeds[0]?.chain_id;
   const steps = (lineage || []).filter((e) => e.chain_id === state.chain);
-  return `<div class="heading"><div><h1>因子谱系</h1><p>沿独立种子链查看保留、替换和历次证据。相同公式通过 factor ID 区分演化实例。</p></div></div><section class="panel"><div class="controls"><label for="chain-select">选择因子链</label><select id="chain-select" class="lineage-select">${seeds.map((e) => `<option value="${esc(e.chain_id)}" ${e.chain_id === state.chain ? "selected" : ""}>${esc(e.chain_id + " · " + e.child)}</option>`).join("")}</select></div><div class="flow"><span>${steps.filter((e) => e.round > 0).length} 次演化决策</span><span>${steps.filter((e) => e.round > 0 && e.child).length} 次替换</span></div>${chainTimeline(steps)}${raw(memory?.[state.chain] || [], "这条链的完整 memory.json 内容")}</section>`;
+  return `<div class="heading"><div><h1>因子谱系</h1><p>按子代来源追踪每条种子链。全局竞争中的被比较因子单列在决策记录中。</p></div></div><section class="panel"><div class="controls"><label for="chain-select">选择因子链</label><select id="chain-select" class="lineage-select">${seeds.map((e) => `<option value="${esc(e.chain_id)}" ${e.chain_id === state.chain ? "selected" : ""}>${esc(e.chain_id + " · " + e.child)}</option>`).join("")}</select></div><div class="flow"><span>${steps.filter((e) => e.round > 0).length} 次演化决策</span><span>${steps.filter((e) => e.round > 0 && e.child).length} 次替换</span></div>${chainTimeline(steps)}${memory?.[state.chain] ? raw(memory[state.chain], "这条链的完整 memory.json 内容") : ""}</section>`;
 }
 function filesView() {
   const files = meta.files;
@@ -629,6 +714,10 @@ document.addEventListener("click", async (e) => {
   if (!b || b.disabled) return;
   const d = b.dataset;
   if (d.round !== undefined) {
+    if (d.stage) {
+      state.tab = ["changes", "pool"].includes(d.stage) ? d.stage : "parents";
+      state.parentTab = d.stage === "candidates" ? "candidates" : "evidence";
+    }
     await gotoRound(+d.round);
     return;
   }
@@ -667,6 +756,7 @@ document.addEventListener("click", async (e) => {
     state.tab = "parents";
     state.parentTab = "candidates";
     await render();
+    if (d.line) document.getElementById("proposal-" + d.line)?.scrollIntoView({block: "center"});
     return;
   }
   if (d.evidence) {

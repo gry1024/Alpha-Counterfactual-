@@ -26,6 +26,8 @@ class ReaderTests(unittest.TestCase):
             self.assertEqual(reader.round(1)['warnings'],[])
             self.assertEqual(reader.meta()['complete'],0)
             (p/'pool_1.json').write_text('{"exprs":["$open"]}')
+            self.assertEqual(reader.meta()['complete'],1)
+            self.assertFalse(reader.meta()['rounds'][1]['evaluated'])
             (p/'pool_1.metrics.json').write_text('{"Test":{"ric":0.2}}')
             self.assertEqual(reader.meta()['complete'],1)
 
