@@ -1,3 +1,5 @@
+[在线阅读本分支源码](https://raw.githack.com/gry1024/Alpha-Counterfactual-/refs/heads/main/reader.html) · [下载离线 HTML](https://github.com/gry1024/Alpha-Counterfactual-/raw/refs/heads/main/reader.html)
+
 # AlphaCREAM: Counterfactual Reasoning and Evidence-Guided Evolution for Alpha Mining
 
 [](#alphacream-counterfactual-reasoning-and-evidence-guided-evolution-for-alpha-mining)
