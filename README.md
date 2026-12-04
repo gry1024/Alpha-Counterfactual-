@@ -1,3 +1,5 @@
+[在线阅读本分支源码](https://raw.githack.com/gry1024/Alpha-Counterfactual-/refs/heads/exp/cf-attr/reader.html) · [下载离线 HTML](https://github.com/gry1024/Alpha-Counterfactual-/raw/refs/heads/exp/cf-attr/reader.html)
+
 # 反事实因子分解与模块重组进化（CF-MR）
 
 按 `research.md` 的迭代流程：把 AlphaSAGE / PPO 种子因子先做反事实归因分解，再用跨因子模块重组进化，得到比起点 pool 更强的因子池。
